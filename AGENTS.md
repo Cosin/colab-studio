@@ -8,11 +8,11 @@
 
 - **应用名称**：Colab Studio（Go Module：`colab-gui`）
 - **技术栈**：Go `1.27.4`（`CGO_ENABLED=0`） + [MyGo](https://github.com/egoist/mygo) (`v1.0.0-beta.15`，Windows 使用系统 WebView2) + 原生 HTML/CSS/JS（`//go:embed all:web`，零 Node 构建步骤）
-- **当前版本**：`v1.0.1`
+- **当前版本**：`v1.0.3`
 - **版本迭代规范**：遵循语义化版本；**后续小功能迭代与修复默认递增第三位补丁号**（`1.0.0` → `1.0.1` → `1.0.2` ...）。主/次版本号仅在重大架构变化时提升。
 - **核心边界（明确做什么 / 不做什么）**：
-  - **负责**：Google OAuth2 登录、Colab 机器申请（无超时持续抢卡 + 孤儿机接管）、算力 CCU 展示、定时保活、纯 Go 挂载/卸载 Google Drive、多路复用 SSH 端口转发（`-L` / `-R`）、本地 SSH 代理网关与一键开终端、Tailscale OAuth 自动组网、Webhook 通知、本地配置与 HTTP 诊断日志落盘。
-  - **暂不做**：不把具体大模型部署逻辑（vLLM / ComfyUI / TTS 等）硬编码进本软件；模型部署优先通过暴露的本地 SSH 入口外部完成（未来如需扩展，可优先做轻量的「申请后执行自定义 Shell 模板」而非硬编码模型栈）。
+  - **负责**：Google OAuth2 登录、Colab 机器申请（无超时持续抢卡 + 孤儿机接管）、算力 CCU 展示、定时保活、纯 Go 挂载/卸载 Google Drive、**运行指定本地 `.ipynb` Notebook（流式输出 + 环境变量注入 + Kernel 中断 + 申请后自动运行）**、多路复用 SSH 端口转发（`-L` / `-R`）、本地 SSH 代理网关与一键开终端、Tailscale OAuth 自动组网、Webhook 通知、本地配置与 HTTP 诊断日志落盘。
+  - **暂不做**：不把具体大模型部署逻辑（vLLM / ComfyUI / TTS 等）硬编码进本软件；统一通过运行用户自己的 `.ipynb` 或外部 SSH 完成。
   - **不做自定义代理设置界面**：已移除应用内代理输入框与 `SetProxy` 配置，HTTP 客户端默认使用标准 `http.ProxyFromEnvironment` 跟随系统环境变量。
 
 ---
@@ -48,7 +48,9 @@ colab-gui/
 │   │   ├── client.go                # Colab Tunnel API：列表、二段 XSRF 申请/释放、持续重试与孤儿机接管、保活、CCU
 │   │   ├── client_test.go           # Mock HTTP 单测（XSSI、XSRF、保活、503 孤儿机接管）
 │   │   ├── drive.go                 # 纯 Go Jupyter Kernel WebSocket + dfs_ephemeral Drive 挂载/卸载
-│   │   └── drive_test.go            # Mock Kernel WebSocket + 交互授权挂载单测
+│   │   ├── drive_test.go            # Mock Kernel WebSocket + 交互授权挂载单测
+│   │   ├── notebook.go              # 纯 Go .ipynb 解析、单连接多 Cell 顺序执行、流式输出、环境变量注入与 Kernel 中断
+│   │   └── notebook_test.go         # .ipynb 解析、环境变量与多 Cell 流式执行单测
 │   ├── keepalive/
 │   │   ├── manager.go               # 按机器独立心跳协程、SSH 心跳联动、404 自动停止
 │   │   └── manager_test.go          # 保活启停与 404 自动停止单测
@@ -110,7 +112,13 @@ colab-gui/
 - 通过 `POST /api/v2/oauth/token` + `POST /api/v2/tailnet/-/keys` 动态签发**一次性、预授权、带标签的短期 Auth Key**，并通过共享 SSH 会话的 `stdin` 传给远端脚本（避免暴露在命令行参数与日志中）；
 - 因 Google Colab 容器无 `/dev/net/tun` 且无 `systemd`，脚本从 `pkgs.tailscale.com/stable/?mode=json` 拉取最新 Linux amd64 静态二进制，并以 `tailscaled --tun=userspace-networking --socket=/tmp/tailscaled.sock` 后台常驻运行，支持申请成功后自动接入或对已有机器手动一键接入，上线后显示 Tailscale IP / MagicDNS 并可选发 Webhook 通知。
 
-### 4.5 本地数据目录与日志
+### 4.5 纯 Go 运行指定 `.ipynb` Notebook
+- 在 [internal/colab/notebook.go](internal/colab/notebook.go) 解析 nbformat JSON（兼容字符串与字符串数组 `source`、提取 `#@title` / 注释作为 Cell 标题），跳过空单元和 Markdown 单元，在单条 Jupyter Kernel WebSocket 上顺序执行所有 `code` cell；
+- 运行前支持注入自定义环境变量（`KEY=VALUE` 多行文本，通过静默 `os.environ.update(...)` 注入，替代 Colab 网页端无法外部读取的 Secrets）；
+- 执行过程中实时流式推送 `stdout` / `stderr` / `display_data`（自动剥离 ANSI 颜色码并做 180ms 节流广播），支持随时通过 `POST /api/kernels/<id>/interrupt` 中断远端 Kernel；
+- 若任意 Cell 调用 `drive.mount(...)`，自动拦截 `dfs_ephemeral` 并复用应用的 Google Drive 授权弹窗，无需改造原有 Colab Notebook；支持常用 `.ipynb` 收藏、申请机器成功后自动执行以及执行完成/失败自动推送 Webhook。
+
+### 4.6 本地数据目录与日志
 - 所有持久化数据位于 `os.UserConfigDir()/colab-gui`（Windows 默认为 `%AppData%\colab-gui\`）：
   - `token.json`：Google OAuth2 Token 与用户信息
   - `settings.json`：机器别名与 Webhook 配置

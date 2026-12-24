@@ -8,6 +8,8 @@
     user: null,
     webhook: { enabled: false, url: "", format: "auto" },
     tailscale: { enabled: false, clientId: "", clientSecret: "", tags: "tag:colab", hostnamePrefix: "colab", enableSsh: true, ephemeral: true },
+    notebooks: [],
+    notebookEnv: "",
     ccu: null,
     runtimes: [],
     pendingAssigns: [],
@@ -227,6 +229,8 @@
     renderForwards(forwards);
     renderBridges(runtimes);
     renderLogs(logs);
+    renderSavedNotebooksUI();
+    renderNotebookOutputModal();
 
     // Auto-open Drive authorization modal when a runtime enters awaiting_auth state.
     const authNeeded = runtimes.find((r) => r.drive?.status === "awaiting_auth" && r.drive?.authUrl);
@@ -308,6 +312,8 @@
       const drStatus = dr?.status || "idle";
       const ts = rt.tailscale;
       const tsStatus = ts?.status || "idle";
+      const nb = rt.notebook;
+      const nbStatus = nb?.status || "idle";
       let driveBadge = "";
       if (drStatus === "mounted") {
         driveBadge = `<span class="tag tag-green">📁 Drive: ${escapeHTML(dr.mountPath || "/content/drive")}</span>`;
@@ -389,6 +395,44 @@
         `;
       }
 
+      let nbBadge = "";
+      if (nbStatus === "running") {
+        nbBadge = `<span class="tag tag-blue">📓 运行中 ${nb.currentCell || 0}/${nb.totalCells || 0}</span>`;
+      } else if (nbStatus === "completed") {
+        nbBadge = `<span class="tag tag-green">📓 Notebook 完成</span>`;
+      } else if (nbStatus === "error") {
+        nbBadge = `<span class="tag tag-hm">📓 Notebook 失败</span>`;
+      }
+
+      let nbBarHTML = "";
+      if (nb && nbStatus !== "idle") {
+        const isRunning = nbStatus === "running";
+        const barCls = nbStatus === "error" ? "drive-bar drive-err" : "drive-bar";
+        const progressLabel = isRunning
+          ? `正在运行 ${nb.notebookName} (Cell ${nb.currentCell || 0}/${nb.totalCells || 0}${nb.cellTitle ? " · " + nb.cellTitle : ""})`
+          : nbStatus === "completed"
+            ? `✓ ${nb.notebookName}：${nb.stage || "执行完成"}`
+            : nbStatus === "canceled"
+              ? `已停止 ${nb.notebookName}`
+              : `✕ ${nb.notebookName} 失败：${nb.error || "执行异常"}`;
+        nbBarHTML = `
+          <div class="${barCls}">
+            <div class="inline-row" style="min-width:0;flex:1">
+              ${isRunning ? '<div class="spinner" style="width:16px;height:16px;border-width:2px;margin:0"></div>' : ""}
+              <span style="overflow:hidden;text-overflow:ellipsis">${escapeHTML(progressLabel)}</span>
+            </div>
+            <div class="inline-row">
+              <button class="btn btn-secondary btn-sm" data-action="nb-output" data-ep="${escapeHTML(rt.endpoint)}">查看输出</button>
+              ${
+                isRunning
+                  ? `<button class="btn btn-danger btn-sm" data-action="nb-stop" data-ep="${escapeHTML(rt.endpoint)}">停止</button>`
+                  : `<button class="btn btn-ghost btn-sm" data-action="nb-clear" data-ep="${escapeHTML(rt.endpoint)}">关闭</button>`
+              }
+            </div>
+          </div>
+        `;
+      }
+
       return `
         <article class="runtime-card" data-ep="${escapeHTML(rt.endpoint)}">
           <div class="rt-head">
@@ -400,6 +444,7 @@
                 ${rt.sshBridge?.running ? `<span class="tag tag-blue">本地 SSH :${rt.sshBridge.localPort}</span>` : ""}
                 ${driveBadge}
                 ${tsBadge}
+                ${nbBadge}
               </div>
               <div class="rt-title-row">
                 <span class="rt-name">${escapeHTML(displayName)}</span>
@@ -417,6 +462,7 @@
 
           ${driveBarHTML}
           ${tsBarHTML}
+          ${nbBarHTML}
 
           <div class="keepalive-bar">
             <div class="keepalive-top">
@@ -465,6 +511,9 @@
               }
               <button class="btn btn-secondary btn-sm" data-action="ts-setup" data-ep="${escapeHTML(rt.endpoint)}" ${tsStatus === "connecting" ? "disabled" : ""}>
                 ${tsStatus === "connected" ? "🔄 重连 Tailscale" : "🌐 接入 Tailscale"}
+              </button>
+              <button class="btn btn-secondary btn-sm" data-action="nb-open" data-ep="${escapeHTML(rt.endpoint)}" ${nbStatus === "running" ? "disabled" : ""}>
+                📓 运行 ipynb
               </button>
             </div>
           </div>
@@ -585,6 +634,99 @@
         </div>
       `;
     }).join("");
+  }
+
+  function renderSavedNotebooksUI() {
+    const notebooks = state.notebooks || [];
+
+    // 1. Update Assign modal dropdown
+    const assignSel = $("assignAutoNotebook");
+    if (assignSel) {
+      const prev = assignSel.value;
+      assignSel.innerHTML =
+        '<option value="">不自动运行</option>' +
+        notebooks
+          .map(
+            (nb) =>
+              `<option value="${escapeHTML(nb.path)}">${escapeHTML(nb.name)} (${nb.cellCount} cells)</option>`
+          )
+          .join("");
+      if (prev && notebooks.some((n) => n.path === prev)) {
+        assignSel.value = prev;
+      }
+    }
+
+    // 2. Update Run Notebook modal saved list
+    const listBox = $("savedNotebooksList");
+    if (!listBox) return;
+    if (notebooks.length === 0) {
+      listBox.innerHTML = '<div class="hint">暂无常用 Notebook，点击上方「浏览本地 .ipynb」添加。</div>';
+      return;
+    }
+    const curPath = $("nbFilePath").value.trim();
+    listBox.innerHTML = notebooks
+      .map(
+        (nb) => `
+          <div class="nb-saved-item ${curPath === nb.path ? "active" : ""}" data-nb-select="${escapeHTML(nb.path)}">
+            <div class="nb-saved-main">
+              <div class="nb-saved-name">
+                <span>📓 ${escapeHTML(nb.name)}</span>
+                <span class="tag tag-cpu">${nb.cellCount} cells</span>
+              </div>
+              <div class="nb-saved-path" title="${escapeHTML(nb.path)}">${escapeHTML(nb.path)}</div>
+            </div>
+            <button type="button" class="btn-icon-close" data-nb-remove="${escapeHTML(nb.id)}" title="从常用列表移除">✕</button>
+          </div>
+        `
+      )
+      .join("");
+  }
+
+  function renderNotebookOutputModal() {
+    const modal = $("notebookOutputModal");
+    if (!modal || modal.classList.contains("hidden")) return;
+    const ep = $("nbOutEndpoint").value;
+    const rt = (state.runtimes || []).find((r) => r.endpoint === ep);
+    const nb = rt?.notebook;
+    if (!nb) return;
+
+    $("nbOutTitle").textContent = `📓 ${nb.notebookName}`;
+    $("nbOutSubtitle").textContent = `机器：${rt.alias ? `${rt.alias} (${ep})` : ep} · 路径：${nb.notebookPath}`;
+
+    const isRunning = nb.status === "running";
+    const statusText = isRunning
+      ? `运行中 · Cell ${nb.currentCell || 0}/${nb.totalCells || 0}${nb.cellTitle ? " · " + nb.cellTitle : ""}`
+      : nb.status === "completed"
+        ? `✓ ${nb.stage || "全部执行完成"}`
+        : nb.status === "canceled"
+          ? "已手动停止"
+          : `✕ 执行失败：${nb.error || ""}`;
+
+    $("nbOutStatusBar").innerHTML = `
+      <div class="inline-row">
+        <span class="dot ${isRunning ? "dot-amber" : nb.status === "completed" ? "dot-green" : "dot-red"}"></span>
+        <span>${escapeHTML(statusText)}</span>
+      </div>
+      <span class="hint">${nb.stage && isRunning ? escapeHTML(nb.stage) : ""}</span>
+    `;
+
+    const consoleEl = $("nbOutConsole");
+    const nearBottom = consoleEl.scrollHeight - consoleEl.scrollTop - consoleEl.clientHeight < 60;
+    consoleEl.textContent = nb.output || (isRunning ? "等待 Kernel 输出..." : "（无标准输出）");
+    if (nearBottom) {
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+
+    $("btnNbOutStop").classList.toggle("hidden", !isRunning);
+    $("btnNbOutRerun").classList.toggle("hidden", isRunning);
+  }
+
+  function openNotebookOutputModal(ep) {
+    $("nbOutEndpoint").value = ep;
+    openModal("notebookOutputModal");
+    renderNotebookOutputModal();
+    const consoleEl = $("nbOutConsole");
+    consoleEl.scrollTop = consoleEl.scrollHeight;
   }
 
   function renderLogs(logs) {
@@ -891,8 +1033,22 @@
       const tsReady = Boolean(state.tailscale?.clientId && state.tailscale?.clientSecret && state.tailscale?.tags);
       $("assignAutoTailscale").checked = Boolean(state.tailscale?.enabled && tsReady);
       renderAcceleratorPicker();
+      renderSavedNotebooksUI();
       openModal("assignModal");
     };
+    $("btnAssignPickNotebook").addEventListener("click", async () => {
+      try {
+        const beforeLen = (state.notebooks || []).length;
+        const next = await call("PickNotebookFile");
+        applyState(next);
+        const list = next.notebooks || [];
+        if (list.length > 0 && (list.length > beforeLen || !$("assignAutoNotebook").value)) {
+          $("assignAutoNotebook").value = list[list.length - 1].path;
+        }
+      } catch (err) {
+        toast(errMsg(err), "error");
+      }
+    });
     $("btnOpenAssignModal").addEventListener("click", openAssign);
     $("btnEmptyAssign").addEventListener("click", openAssign);
 
@@ -926,6 +1082,7 @@
           autoKeep: $("assignAutoKeep").checked,
           keepSec: Number($("assignKeepSec").value || 120),
           autoTailscale: $("assignAutoTailscale").checked,
+          autoNotebookPath: $("assignAutoNotebook").value || "",
           retryIntervalSec: Number($("assignRetrySec").value || 15),
         });
         $("assignAlias").value = "";
@@ -1023,6 +1180,22 @@
           copyText(btn.dataset.ip || "", "Tailscale IP");
         } else if (action === "ts-copy-dns") {
           copyText(btn.dataset.dns || "", "MagicDNS 域名");
+        } else if (action === "nb-open") {
+          const rt = (state.runtimes || []).find((r) => r.endpoint === ep);
+          $("nbTargetEndpoint").value = ep;
+          $("nbTargetLabel").value = rt?.alias ? `${rt.alias} (${ep})` : ep;
+          const defaultPath = rt?.notebook?.notebookPath || state.notebooks?.[0]?.path || "";
+          $("nbFilePath").value = defaultPath;
+          $("nbEnvInput").value = state.notebookEnv || "";
+          renderSavedNotebooksUI();
+          openModal("notebookRunModal");
+        } else if (action === "nb-output") {
+          openNotebookOutputModal(ep);
+        } else if (action === "nb-stop") {
+          applyState(await call("StopNotebook", ep));
+          toast("已发送停止信号并中断 Kernel", "info");
+        } else if (action === "nb-clear") {
+          applyState(await call("ClearNotebookRun", ep));
         }
       } catch (err) {
         toast(errMsg(err), "error");
@@ -1041,6 +1214,79 @@
       try {
         applyState(await call("MountDrive", ep, mountPath, force));
         toast("已开始挂载 Google Drive...", "info");
+      } catch (err) {
+        toast(errMsg(err), "error");
+      }
+    });
+
+    // Notebook Run modal bindings
+    $("btnPickNotebook").addEventListener("click", async () => {
+      try {
+        const next = await call("PickNotebookFile");
+        applyState(next);
+        const list = next.notebooks || [];
+        if (list.length > 0) {
+          $("nbFilePath").value = list[list.length - 1].path;
+          renderSavedNotebooksUI();
+        }
+      } catch (err) {
+        toast(errMsg(err), "error");
+      }
+    });
+
+    $("savedNotebooksList").addEventListener("click", async (e) => {
+      const rmBtn = e.target.closest("[data-nb-remove]");
+      if (rmBtn) {
+        e.stopPropagation();
+        applyState(await call("RemoveNotebook", rmBtn.dataset.nbRemove));
+        return;
+      }
+      const item = e.target.closest("[data-nb-select]");
+      if (item) {
+        $("nbFilePath").value = item.dataset.nbSelect;
+        renderSavedNotebooksUI();
+      }
+    });
+
+    $("notebookRunForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const ep = $("nbTargetEndpoint").value;
+      const nbPath = $("nbFilePath").value.trim();
+      const envText = $("nbEnvInput").value;
+      if (!nbPath) return toast("请先选择或填写 .ipynb 文件路径", "warn");
+      const btn = $("btnStartNotebook");
+      btn.disabled = true;
+      try {
+        const next = await call("RunNotebook", ep, nbPath, envText);
+        applyState(next);
+        closeModal("notebookRunModal");
+        openNotebookOutputModal(ep);
+        toast("已开始运行 Notebook！", "info");
+      } catch (err) {
+        toast(errMsg(err), "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Notebook Output Viewer buttons
+    $("btnNbOutCopy").addEventListener("click", () => {
+      const text = $("nbOutConsole").textContent || "";
+      if (!text) return toast("暂无可复制的输出", "warn");
+      copyText(text, "Notebook 输出");
+    });
+    $("btnNbOutStop").addEventListener("click", async () => {
+      const ep = $("nbOutEndpoint").value;
+      applyState(await call("StopNotebook", ep));
+      toast("已发送停止信号并中断 Kernel", "info");
+    });
+    $("btnNbOutRerun").addEventListener("click", async () => {
+      const ep = $("nbOutEndpoint").value;
+      const rt = (state.runtimes || []).find((r) => r.endpoint === ep);
+      if (!rt?.notebook?.notebookPath) return;
+      try {
+        applyState(await call("RunNotebook", ep, rt.notebook.notebookPath, state.notebookEnv || ""));
+        toast("已重新开始运行 Notebook", "info");
       } catch (err) {
         toast(errMsg(err), "error");
       }

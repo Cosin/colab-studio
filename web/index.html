@@ -337,6 +337,16 @@
           <button type="button" class="btn-link" id="btnAssignOpenTailscale">配置 Tailscale OAuth →</button>
         </div>
 
+        <div class="field">
+          <label>申请成功后自动运行 Notebook（可选）</label>
+          <div class="inline-row">
+            <select id="assignAutoNotebook">
+              <option value="">不自动运行</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnAssignPickNotebook" style="white-space:nowrap">＋ 选择 .ipynb</button>
+          </div>
+        </div>
+
         <div class="webhook-hint-bar">
           <span id="assignWebhookStatus" class="hint">Webhook 通知未启用</span>
           <button type="button" class="btn-link" id="btnAssignOpenSettings">前往设置配置 Webhook →</button>
@@ -517,6 +527,73 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-danger" id="btnDriveCancelAuth">取消挂载</button>
           <button type="button" class="btn btn-primary" id="btnDriveConfirmAuth">✓ 我已完成授权，继续挂载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Run Jupyter Notebook (.ipynb) -->
+  <div id="notebookRunModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>📓 运行指定 Notebook (.ipynb)</h2>
+        <button class="btn-icon-close" data-close="notebookRunModal">✕</button>
+      </div>
+      <form id="notebookRunForm" class="modal-body">
+        <input type="hidden" id="nbTargetEndpoint" />
+        <div class="field">
+          <label>目标机器</label>
+          <input id="nbTargetLabel" type="text" readonly />
+        </div>
+
+        <div class="field">
+          <div class="field-row">
+            <label>选择本地 .ipynb 文件</label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnPickNotebook">📂 浏览本地 .ipynb</button>
+          </div>
+          <input id="nbFilePath" type="text" placeholder="点击右上角「浏览本地 .ipynb」或直接粘贴本机 .ipynb 文件路径" required />
+        </div>
+
+        <div class="field">
+          <label>常用 Notebook 列表（点击快速选用）</label>
+          <div id="savedNotebooksList" class="nb-saved-list"></div>
+        </div>
+
+        <div class="field">
+          <label>注入环境变量（可选，每行 KEY=VALUE，支持 # 注释）</label>
+          <textarea id="nbEnvInput" rows="3" placeholder="例如：&#10;HF_TOKEN=hf_xxx&#10;QWEN_TTS_API_KEY=my-secret"></textarea>
+          <div class="hint">若 Notebook 内包含 <code>drive.mount(...)</code>，执行时将自动衔接本软件的 Google Drive 授权弹窗。</div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="notebookRunModal">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnStartNotebook">▶ 开始运行</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Live Notebook Output Viewer -->
+  <div id="notebookOutputModal" class="modal-backdrop hidden">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <div>
+          <h2 id="nbOutTitle">📓 Notebook 实时输出</h2>
+          <div class="hint mt-6" id="nbOutSubtitle">--</div>
+        </div>
+        <button class="btn-icon-close" data-close="notebookOutputModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="nbOutEndpoint" />
+        <div class="nb-out-status" id="nbOutStatusBar"></div>
+        <pre id="nbOutConsole" class="nb-output-console"></pre>
+        <div class="modal-footer" style="justify-content: space-between;">
+          <div class="inline-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnNbOutCopy">复制输出</button>
+            <button type="button" class="btn btn-danger btn-sm hidden" id="btnNbOutStop">■ 停止运行</button>
+            <button type="button" class="btn btn-primary btn-sm hidden" id="btnNbOutRerun">↻ 重新运行</button>
+          </div>
+          <button type="button" class="btn btn-ghost" data-close="notebookOutputModal">关闭窗口（后台继续运行）</button>
         </div>
       </div>
     </div>

@@ -92,6 +92,36 @@ type tailscaleEntry struct {
 	cancel context.CancelFunc
 }
 
+// SavedNotebook represents a user-saved local .ipynb file for quick or automatic execution.
+type SavedNotebook struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	CellCount int    `json:"cellCount"`
+}
+
+// NotebookRunState tracks the live execution of an .ipynb file on a Colab runtime.
+type NotebookRunState struct {
+	Endpoint     string    `json:"endpoint"`
+	NotebookPath string    `json:"notebookPath"`
+	NotebookName string    `json:"notebookName"`
+	Status       string    `json:"status"` // idle | running | completed | error | canceled
+	CurrentCell  int       `json:"currentCell"`
+	TotalCells   int       `json:"totalCells"`
+	CellTitle    string    `json:"cellTitle,omitempty"`
+	Stage        string    `json:"stage,omitempty"`
+	Output       string    `json:"output,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	StartedAt    time.Time `json:"startedAt,omitempty"`
+	FinishedAt   time.Time `json:"finishedAt,omitempty"`
+}
+
+type notebookRunEntry struct {
+	state    NotebookRunState
+	kernelID string
+	cancel   context.CancelFunc
+}
+
 // RuntimeView combines Colab assignment metadata with local keep-alive & tunnel status.
 type RuntimeView struct {
 	Endpoint        string                `json:"endpoint"`
@@ -107,6 +137,7 @@ type RuntimeView struct {
 	SSHBridge       *tunnel.SSHBridgeInfo `json:"sshBridge,omitempty"`
 	Drive           *DriveMountState      `json:"drive,omitempty"`
 	Tailscale       *TailscaleState       `json:"tailscale,omitempty"`
+	Notebook        *NotebookRunState     `json:"notebook,omitempty"`
 }
 
 // AppState is the complete snapshot pushed to the MyGo frontend.
@@ -117,6 +148,8 @@ type AppState struct {
 	User            *auth.UserInfo       `json:"user,omitempty"`
 	Webhook         notify.WebhookConfig `json:"webhook"`
 	Tailscale       tailscale.Config     `json:"tailscale"`
+	Notebooks       []SavedNotebook      `json:"notebooks"`
+	NotebookEnv     string               `json:"notebookEnv"`
 	CCU             *colab.CCUInfo       `json:"ccu,omitempty"`
 	Runtimes        []RuntimeView        `json:"runtimes"`
 	PendingAssigns  []PendingAssign      `json:"pendingAssigns"`
@@ -139,6 +172,7 @@ type AssignRequest struct {
 	AutoKeep         bool   `json:"autoKeep"`
 	KeepSec          int    `json:"keepSec"`
 	AutoTailscale    bool   `json:"autoTailscale"`
+	AutoNotebookPath string `json:"autoNotebookPath"`
 	RetryIntervalSec int    `json:"retryIntervalSec"`
 }
 
@@ -153,16 +187,19 @@ type ForwardRequest struct {
 }
 
 type persistedSettings struct {
-	Aliases   map[string]string    `json:"aliases"`
-	Webhook   notify.WebhookConfig `json:"webhook"`
-	Tailscale tailscale.Config     `json:"tailscale"`
+	Aliases     map[string]string    `json:"aliases"`
+	Webhook     notify.WebhookConfig `json:"webhook"`
+	Tailscale   tailscale.Config     `json:"tailscale"`
+	Notebooks   []SavedNotebook      `json:"notebooks,omitempty"`
+	NotebookEnv string               `json:"notebookEnv,omitempty"`
 }
 
-// EventSink receives real-time updates to broadcast to MyGo windows.
+// EventSink receives real-time updates to broadcast to MyGo windows and handles native dialogs.
 type EventSink interface {
 	EmitState(state AppState)
 	EmitLog(entry LogEntry)
 	EmitNotice(notice Notice)
+	PickNotebookFile(ctx context.Context) (string, error)
 }
 
 // ColabApp is the MyGo-bound service backing the visualization tool.
@@ -184,6 +221,7 @@ type ColabApp struct {
 	pendingAssigns  map[string]*pendingAssignEntry
 	driveMounts     map[string]*driveMountEntry
 	tailscaleNodes  map[string]*tailscaleEntry
+	notebookRuns    map[string]*notebookRunEntry
 	assignSeq       atomic.Int64
 	lastAssignError string
 	ccu             *colab.CCUInfo
@@ -224,6 +262,7 @@ func NewColabApp(sink EventSink) (*ColabApp, error) {
 		pendingAssigns: make(map[string]*pendingAssignEntry),
 		driveMounts:    make(map[string]*driveMountEntry),
 		tailscaleNodes: make(map[string]*tailscaleEntry),
+		notebookRuns:   make(map[string]*notebookRunEntry),
 	}
 	app.loadSettings()
 
@@ -287,6 +326,12 @@ func (a *ColabApp) Close() {
 			ts.cancel()
 		}
 		delete(a.tailscaleNodes, ep)
+	}
+	for ep, nb := range a.notebookRuns {
+		if nb.cancel != nil {
+			nb.cancel()
+		}
+		delete(a.notebookRuns, ep)
 	}
 	a.mu.Unlock()
 
@@ -359,6 +404,13 @@ func (a *ColabApp) GetState() AppState {
 	for ep, ts := range a.tailscaleNodes {
 		tsMap[ep] = ts.state
 	}
+	nbMap := make(map[string]NotebookRunState, len(a.notebookRuns))
+	for ep, nb := range a.notebookRuns {
+		nbMap[ep] = nb.state
+	}
+	savedNotebooks := make([]SavedNotebook, len(a.settings.Notebooks))
+	copy(savedNotebooks, a.settings.Notebooks)
+	nbEnv := a.settings.NotebookEnv
 	a.mu.RUnlock()
 
 	keepMap := a.keepMgr.Snapshot()
@@ -409,6 +461,10 @@ func (a *ColabApp) GetState() AppState {
 			tsCopy := ts
 			rv.Tailscale = &tsCopy
 		}
+		if nb, ok := nbMap[as.Endpoint]; ok {
+			nbCopy := nb
+			rv.Notebook = &nbCopy
+		}
 		runtimes = append(runtimes, rv)
 	}
 
@@ -424,6 +480,8 @@ func (a *ColabApp) GetState() AppState {
 		User:            user,
 		Webhook:         webhookCfg,
 		Tailscale:       tsCfg,
+		Notebooks:       savedNotebooks,
+		NotebookEnv:     nbEnv,
 		CCU:             ccuCopy,
 		Runtimes:        runtimes,
 		PendingAssigns:  pending,
@@ -533,6 +591,12 @@ func (a *ColabApp) Logout() (AppState, error) {
 			ts.cancel()
 		}
 		delete(a.tailscaleNodes, ep)
+	}
+	for ep, nb := range a.notebookRuns {
+		if nb.cancel != nil {
+			nb.cancel()
+		}
+		delete(a.notebookRuns, ep)
 	}
 	a.mu.Unlock()
 
@@ -824,6 +888,17 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 			}(assigned.Endpoint)
 		}
 
+		if nbPath := strings.TrimSpace(req.AutoNotebookPath); nbPath != "" {
+			a.mu.RLock()
+			savedEnv := a.settings.NotebookEnv
+			a.mu.RUnlock()
+			go func(ep, p, envStr string) {
+				if _, nbErr := a.RunNotebook(ep, p, envStr); nbErr != nil {
+					a.addLog("error", fmt.Sprintf("自动运行 Notebook 失败 [%s]: %v", ep, nbErr))
+				}
+			}(assigned.Endpoint, nbPath, savedEnv)
+		}
+
 		if webhookCfg.Enabled && strings.TrimSpace(webhookCfg.URL) != "" {
 			go a.sendAssignWebhook(webhookCfg, *assigned, alias, attempts, elapsedSec, ccuCopy)
 		}
@@ -927,6 +1002,12 @@ func (a *ColabApp) UnassignRuntime(ctx context.Context, endpoint string) (AppSta
 			ts.cancel()
 		}
 		delete(a.tailscaleNodes, endpoint)
+	}
+	if nb, ok := a.notebookRuns[endpoint]; ok {
+		if nb.cancel != nil {
+			nb.cancel()
+		}
+		delete(a.notebookRuns, endpoint)
 	}
 	a.mu.Unlock()
 	a.saveSettings()
@@ -1322,6 +1403,359 @@ func (a *ColabApp) CancelTailscale(endpoint string) AppState {
 			ts.cancel()
 		}
 		delete(a.tailscaleNodes, endpoint)
+	}
+	a.mu.Unlock()
+	a.broadcastState()
+	return a.GetState()
+}
+
+// PickNotebookFile opens the native OS file picker for .ipynb files and saves the selection.
+func (a *ColabApp) PickNotebookFile(ctx context.Context) (AppState, error) {
+	if a.sink == nil {
+		return a.GetState(), errors.New("文件选择器不可用")
+	}
+	path, err := a.sink.PickNotebookFile(ctx)
+	if err != nil {
+		return a.GetState(), err
+	}
+	if strings.TrimSpace(path) == "" {
+		return a.GetState(), nil
+	}
+	return a.AddNotebookPath(path)
+}
+
+// AddNotebookPath validates a local .ipynb file and adds/updates it in saved favorites.
+func (a *ColabApp) AddNotebookPath(path string) (AppState, error) {
+	nb, err := colab.ParseNotebookFile(path)
+	if err != nil {
+		return a.GetState(), err
+	}
+	a.upsertSavedNotebook(nb.Path, nb.Name, len(nb.Cells))
+	a.addLog("info", fmt.Sprintf("已添加 Notebook：%s（%d 个代码单元）", nb.Name, len(nb.Cells)))
+	a.broadcastState()
+	return a.GetState(), nil
+}
+
+// RemoveNotebook removes a saved .ipynb entry from favorites.
+func (a *ColabApp) RemoveNotebook(id string) AppState {
+	a.mu.Lock()
+	filtered := make([]SavedNotebook, 0, len(a.settings.Notebooks))
+	for _, item := range a.settings.Notebooks {
+		if item.ID != id {
+			filtered = append(filtered, item)
+		}
+	}
+	a.settings.Notebooks = filtered
+	a.mu.Unlock()
+	a.saveSettings()
+	a.broadcastState()
+	return a.GetState()
+}
+
+// SetNotebookEnv persists optional KEY=VALUE environment variables injected before Notebook runs.
+func (a *ColabApp) SetNotebookEnv(envText string) AppState {
+	a.mu.Lock()
+	a.settings.NotebookEnv = envText
+	a.mu.Unlock()
+	a.saveSettings()
+	a.broadcastState()
+	return a.GetState()
+}
+
+func (a *ColabApp) upsertSavedNotebook(path, name string, cellCount int) {
+	cleanPath := filepath.Clean(path)
+	a.mu.Lock()
+	updated := false
+	for i := range a.settings.Notebooks {
+		if strings.EqualFold(filepath.Clean(a.settings.Notebooks[i].Path), cleanPath) {
+			a.settings.Notebooks[i].Name = name
+			a.settings.Notebooks[i].Path = cleanPath
+			a.settings.Notebooks[i].CellCount = cellCount
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		a.settings.Notebooks = append(a.settings.Notebooks, SavedNotebook{
+			ID:        fmt.Sprintf("nb-%d", time.Now().UnixNano()),
+			Name:      name,
+			Path:      cleanPath,
+			CellCount: cellCount,
+		})
+	}
+	a.mu.Unlock()
+	a.saveSettings()
+}
+
+// RunNotebook parses a local .ipynb and executes all code cells sequentially on the target Colab runtime.
+func (a *ColabApp) RunNotebook(endpoint, notebookPath, envText string) (AppState, error) {
+	if !a.authMgr.IsAuthenticated() {
+		return a.GetState(), errors.New("请先登录 Google 账号")
+	}
+	target, ok := a.resolveRuntimeTarget(endpoint)
+	if !ok {
+		return a.GetState(), fmt.Errorf("未找到机器 %s，请先刷新机器列表", endpoint)
+	}
+	parsed, err := colab.ParseNotebookFile(notebookPath)
+	if err != nil {
+		return a.GetState(), err
+	}
+	a.upsertSavedNotebook(parsed.Path, parsed.Name, len(parsed.Cells))
+
+	a.mu.Lock()
+	a.settings.NotebookEnv = envText
+	as := a.assignments[endpoint]
+	alias := a.settings.Aliases[endpoint]
+	webhookCfg := a.settings.Webhook
+	a.mu.Unlock()
+	a.saveSettings()
+
+	envVars := colab.ParseEnvLines(envText)
+	runCtx, cancel := context.WithCancel(context.Background())
+	startedAt := time.Now()
+
+	entry := &notebookRunEntry{
+		state: NotebookRunState{
+			Endpoint:     endpoint,
+			NotebookPath: parsed.Path,
+			NotebookName: parsed.Name,
+			Status:       "running",
+			CurrentCell:  0,
+			TotalCells:   len(parsed.Cells),
+			Stage:        "正在连接 Colab Kernel...",
+			StartedAt:    startedAt,
+		},
+		cancel: cancel,
+	}
+
+	a.mu.Lock()
+	if prev, exists := a.notebookRuns[endpoint]; exists && prev.cancel != nil {
+		prev.cancel()
+	}
+	a.notebookRuns[endpoint] = entry
+	a.mu.Unlock()
+
+	a.addLog("info", fmt.Sprintf("开始在 [%s] 运行 Notebook：%s（共 %d 个代码单元）", endpoint, parsed.Name, len(parsed.Cells)))
+	a.broadcastState()
+
+	go func() {
+		defer cancel()
+
+		const maxOutputBytes = 48 * 1024
+		var lastEmit time.Time
+
+		appendOutput := func(text string) {
+			a.mu.Lock()
+			cur, stillCurrent := a.notebookRuns[endpoint]
+			if !stillCurrent || cur != entry {
+				a.mu.Unlock()
+				return
+			}
+			cur.state.Output += text
+			if len(cur.state.Output) > maxOutputBytes {
+				cur.state.Output = "...(早期输出已截断)...\n" + cur.state.Output[len(cur.state.Output)-maxOutputBytes:]
+			}
+			shouldEmit := time.Since(lastEmit) >= 180*time.Millisecond
+			if shouldEmit {
+				lastEmit = time.Now()
+			}
+			a.mu.Unlock()
+			if shouldEmit {
+				a.broadcastState()
+			}
+		}
+
+		err := a.colabCli.RunNotebook(runCtx, colab.NotebookRunOptions{
+			Endpoint:   target.Endpoint,
+			RuntimeURL: target.RuntimeURL,
+			ProxyToken: target.ProxyToken,
+			Cells:      parsed.Cells,
+			EnvVars:    envVars,
+			OnKernelReady: func(kernelID string) {
+				a.mu.Lock()
+				if cur, ok := a.notebookRuns[endpoint]; ok && cur == entry {
+					cur.kernelID = kernelID
+				}
+				a.mu.Unlock()
+			},
+			OnStage: func(stage string) {
+				a.mu.Lock()
+				if cur, ok := a.notebookRuns[endpoint]; ok && cur == entry {
+					cur.state.Stage = stage
+				}
+				a.mu.Unlock()
+				a.broadcastState()
+			},
+			OnCellStart: func(cellIndex, totalCells int, title string) {
+				a.mu.Lock()
+				if cur, ok := a.notebookRuns[endpoint]; ok && cur == entry {
+					cur.state.CurrentCell = cellIndex
+					cur.state.TotalCells = totalCells
+					cur.state.CellTitle = title
+				}
+				a.mu.Unlock()
+				a.addLog("info", fmt.Sprintf("[%s] 执行 %s Cell %d/%d：%s", endpoint, parsed.Name, cellIndex, totalCells, title))
+				a.broadcastState()
+			},
+			OnOutput: func(_ string, text string) {
+				appendOutput(text)
+			},
+			OnAuthRequired: func(ctx context.Context, authURL string) error {
+				confirmCh := make(chan struct{}, 1)
+				driveEntry := &driveMountEntry{
+					state: DriveMountState{
+						Endpoint:  endpoint,
+						Status:    "awaiting_auth",
+						MountPath: "/content/drive",
+						AuthURL:   authURL,
+						Stage:     "Notebook 触发了 Google Drive 挂载，请在浏览器批准权限后点击确认",
+					},
+					cancel:    cancel,
+					confirmCh: confirmCh,
+				}
+				a.mu.Lock()
+				a.driveMounts[endpoint] = driveEntry
+				a.mu.Unlock()
+				a.addLog("info", "Notebook 触发 Google Drive 授权，已打开浏览器等待用户确认...")
+				a.emitNotice("info", "Notebook 请求挂载 Google Drive，请在浏览器批准权限后回到软件点击确认")
+				a.broadcastState()
+
+				_ = auth.OpenExternalURL(authURL)
+
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-confirmCh:
+					a.mu.Lock()
+					if cur, ok := a.driveMounts[endpoint]; ok && cur == driveEntry {
+						cur.state.Status = "mounted"
+						cur.state.AuthURL = ""
+						cur.state.Stage = ""
+					}
+					a.mu.Unlock()
+					a.broadcastState()
+					return nil
+				}
+			},
+		})
+
+		elapsedSec := max(int64(time.Since(startedAt).Seconds()), 1)
+
+		a.mu.Lock()
+		cur, stillCurrent := a.notebookRuns[endpoint]
+		if !stillCurrent || cur != entry {
+			a.mu.Unlock()
+			return
+		}
+		cur.cancel = nil
+		cur.state.FinishedAt = time.Now()
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				cur.state.Status = "canceled"
+				cur.state.Stage = "已手动停止"
+				a.mu.Unlock()
+				a.addLog("warn", fmt.Sprintf("已停止运行 Notebook [%s] %s", endpoint, parsed.Name))
+				a.emitNotice("info", "已停止运行 "+parsed.Name)
+				a.broadcastState()
+				return
+			}
+			cur.state.Status = "error"
+			cur.state.Stage = ""
+			cur.state.Error = err.Error()
+			a.mu.Unlock()
+			a.addLog("error", fmt.Sprintf("运行 Notebook 失败 [%s] %s: %v", endpoint, parsed.Name, err))
+			a.emitNotice("error", fmt.Sprintf("%s 运行失败：%v", parsed.Name, err))
+			a.broadcastState()
+			if webhookCfg.Enabled && strings.TrimSpace(webhookCfg.URL) != "" {
+				go a.sendNotebookWebhook(webhookCfg, endpoint, alias, as.HardwareLabel(), parsed.Name, false, elapsedSec, err.Error())
+			}
+			return
+		}
+
+		cur.state.Status = "completed"
+		cur.state.Stage = fmt.Sprintf("全部 %d 个单元执行完成（耗时 %ds）", len(parsed.Cells), elapsedSec)
+		cur.state.Error = ""
+		a.mu.Unlock()
+
+		a.addLog("success", fmt.Sprintf("Notebook 执行完成 [%s] %s（共 %d 个单元，耗时 %ds）", endpoint, parsed.Name, len(parsed.Cells), elapsedSec))
+		a.emitNotice("success", fmt.Sprintf("Notebook %s 执行完成！", parsed.Name))
+		a.broadcastState()
+
+		if webhookCfg.Enabled && strings.TrimSpace(webhookCfg.URL) != "" {
+			go a.sendNotebookWebhook(webhookCfg, endpoint, alias, as.HardwareLabel(), parsed.Name, true, elapsedSec, "")
+		}
+	}()
+
+	return a.GetState(), nil
+}
+
+func (a *ColabApp) sendNotebookWebhook(
+	cfg notify.WebhookConfig,
+	endpoint, alias, hardware, notebookName string,
+	ok bool,
+	elapsedSec int64,
+	errText string,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	title := fmt.Sprintf("✅ Notebook 执行完成：%s", notebookName)
+	eventName := "notebook.completed"
+	lines := []string{
+		fmt.Sprintf("机器：%s (%s)", endpoint, hardware),
+		fmt.Sprintf("Notebook：%s", notebookName),
+		fmt.Sprintf("耗时：%d 秒", elapsedSec),
+	}
+	if alias != "" {
+		lines = append(lines, fmt.Sprintf("别名：%s", alias))
+	}
+	if !ok {
+		title = fmt.Sprintf("❌ Notebook 执行失败：%s", notebookName)
+		eventName = "notebook.failed"
+		lines = append(lines, fmt.Sprintf("错误：%s", errText))
+	}
+	if _, _, err := notify.Send(ctx, cfg, notify.Payload{
+		Event:      eventName,
+		Title:      title,
+		Message:    strings.Join(lines, "\n"),
+		Endpoint:   endpoint,
+		Alias:      alias,
+		Hardware:   hardware,
+		ElapsedSec: elapsedSec,
+	}); err != nil {
+		a.addLog("warn", "Notebook Webhook 通知发送失败: "+err.Error())
+	}
+}
+
+// StopNotebook interrupts the remote Jupyter kernel and cancels the running notebook.
+func (a *ColabApp) StopNotebook(endpoint string) AppState {
+	a.mu.Lock()
+	entry, ok := a.notebookRuns[endpoint]
+	var kernelID string
+	if ok {
+		kernelID = entry.kernelID
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+	}
+	a.mu.Unlock()
+
+	if target, hasTarget := a.resolveRuntimeTarget(endpoint); hasTarget && kernelID != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = a.colabCli.InterruptKernel(ctx, target.RuntimeURL, target.ProxyToken, kernelID)
+		}()
+	}
+	a.broadcastState()
+	return a.GetState()
+}
+
+// ClearNotebookRun clears a finished/errored notebook run status bar from a runtime card.
+func (a *ColabApp) ClearNotebookRun(endpoint string) AppState {
+	a.mu.Lock()
+	if entry, ok := a.notebookRuns[endpoint]; ok && entry.state.Status != "running" {
+		delete(a.notebookRuns, endpoint)
 	}
 	a.mu.Unlock()
 	a.broadcastState()

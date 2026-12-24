@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"io/fs"
 	"log"
@@ -18,7 +19,7 @@ var appIconPNG []byte
 
 // appVersion is overridden at release build time via:
 // -ldflags "-X main.appVersion=1.0.x"
-var appVersion = "1.0.2"
+var appVersion = "1.0.3"
 
 var (
 	eventState  = mygo.NewEvent[service.AppState]("state")
@@ -38,6 +39,20 @@ func (mygoEventSink) EmitLog(entry service.LogEntry) {
 
 func (mygoEventSink) EmitNotice(notice service.Notice) {
 	eventNotice.Broadcast(notice)
+}
+
+func (mygoEventSink) PickNotebookFile(ctx context.Context) (string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent: mygo.CallerWindow(ctx),
+		Title:  "选择 Jupyter Notebook (.ipynb)",
+		Filters: []mygo.FileFilter{
+			{Name: "Jupyter Notebook", Extensions: []string{"ipynb"}},
+		},
+	})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
 }
 
 func main() {
