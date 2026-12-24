@@ -16,6 +16,10 @@ var webAssets embed.FS
 //go:embed assets/icon.png
 var appIconPNG []byte
 
+// appVersion is overridden at release build time via:
+// -ldflags "-X main.appVersion=1.0.x"
+var appVersion = "1.0.0"
+
 var (
 	eventState  = mygo.NewEvent[service.AppState]("state")
 	eventLog    = mygo.NewEvent[service.LogEntry]("log")
@@ -38,7 +42,7 @@ func (mygoEventSink) EmitNotice(notice service.Notice) {
 
 func main() {
 	mygo.App.SetName("Colab Studio")
-	mygo.App.SetVersion("0.1.0")
+	mygo.App.SetVersion(appVersion)
 
 	webFS, err := fs.Sub(webAssets, "web")
 	if err != nil {

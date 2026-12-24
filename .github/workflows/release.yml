@@ -1,0 +1,116 @@
+name: Build & Release Windows amd64
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Build version (e.g. 1.0.0, 1.0.1)"
+        required: false
+        default: "1.0.0"
+      publish_release:
+        description: "Publish a GitHub Release for this manual run"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-amd64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+            $ver = $tag.TrimStart("v")
+            $isTag = "true"
+          } else {
+            $raw = "${{ inputs.version }}".Trim()
+            if (-not $raw) { $raw = "1.0.0" }
+            $ver = $raw.TrimStart("v")
+            $tag = "v$ver"
+            $isTag = "false"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "is_tag=$isTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag=$tag version=$ver is_tag=$isTag"
+
+      - name: Vet and test
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -count=1 -v ./...
+
+      - name: Build Windows amd64 executable
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $exePath = "dist/colab-studio-windows-amd64.exe"
+          $zipPath = "dist/colab-studio-$tag-windows-amd64.zip"
+
+          go build -trimpath -ldflags="-s -w -H windowsgui -X main.appVersion=$ver" -o $exePath .
+          Compress-Archive -Path $exePath, README.md -DestinationPath $zipPath -Force
+
+          $hashes = Get-ChildItem dist | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $hashes | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload build artifact (24h retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: colab-studio-${{ steps.meta.outputs.tag }}-windows-amd64
+          path: dist/*
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_tag == 'true' || inputs.publish_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $files = @(
+            "dist/colab-studio-windows-amd64.exe",
+            "dist/colab-studio-$tag-windows-amd64.zip",
+            "dist/SHA256SUMS.txt"
+          )
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files `
+              --title "Colab Studio $tag" `
+              --generate-notes
+          }
