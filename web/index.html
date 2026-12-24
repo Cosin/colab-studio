@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab Studio — 机器管理 · 保活 · SSH/端口转发</title>
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-logo-img" src="/icon.png" alt="Colab Studio Logo" width="36" height="36" />
+        <div>
+          <div class="brand-title">Colab Studio <span class="badge badge-accent">Go + MyGo · 原生 API</span></div>
+          <div class="brand-sub">申请机器 · 定时保活 · SSH 代理 &amp; 多路端口转发</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="ccuPill" class="pill hidden" title="Google Colab 算力单元 (Compute Units)">
+          <span class="dot dot-amber"></span>
+          <span id="ccuText">CCU --</span>
+        </div>
+
+        <button id="btnSettings" class="btn btn-ghost" title="应用设置（Webhook 通知 / 配置目录 / SSH 密钥）">
+          <span class="dot" id="settingsDot"></span>
+          <span>⚙ 设置</span>
+        </button>
+
+        <button id="btnConfigDir" class="btn btn-ghost" title="打开配置文件与日志目录">
+          📂 配置目录
+        </button>
+
+        <button id="btnRefresh" class="btn btn-ghost hidden" title="刷新机器列表与 Proxy Token">
+          ↻ 刷新
+        </button>
+
+        <button id="btnTheme" class="btn btn-ghost btn-icon" title="切换深色 / 浅色主题">◐</button>
+
+        <div id="userChip" class="user-chip hidden">
+          <span class="user-avatar" id="userAvatar">G</span>
+          <span class="user-email" id="userEmail"></span>
+          <button id="btnLogout" class="btn-link danger" title="退出账号">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Login View (shown when unauthenticated) -->
+    <main id="loginView" class="login-view hidden">
+      <div class="login-card">
+        <div class="login-hero">
+          <div class="hero-icon">⚡</div>
+          <h1>连接你的 Google Colab</h1>
+          <p>纯 Go 直接对接 Colab Tunnel API 与 WebSocket SSH 通道，无需安装 Python 或 colab-cli，即可一站式管理 GPU/TPU 机器、自动保活与本地端口转发。</p>
+        </div>
+
+        <div id="loginPendingBox" class="pending-box hidden">
+          <div class="spinner"></div>
+          <div class="pending-body">
+            <div class="pending-title">等待浏览器完成 Google 授权...</div>
+            <div class="pending-desc">如果浏览器未自动打开，请点击下方复制授权链接手动访问：</div>
+            <div class="inline-row mt-8">
+              <button id="btnCopyAuthUrl" class="btn btn-secondary btn-sm">复制授权链接</button>
+              <button id="btnOpenAuthUrl" class="btn btn-secondary btn-sm">再次打开浏览器</button>
+              <button id="btnCancelLogin" class="btn btn-ghost btn-sm">取消</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="loginButtons" class="login-actions">
+          <button id="btnBrowserLogin" class="btn btn-primary btn-lg">
+            使用 Google 账号一键登录（推荐）
+          </button>
+          <button id="btnToggleManual" class="btn btn-ghost">
+            或使用手动粘贴授权码方式登录 ▾
+          </button>
+        </div>
+
+        <div id="manualLoginBox" class="manual-box hidden">
+          <div class="manual-step">
+            <span>1.</span>
+            <button id="btnOpenManualUrl" class="btn btn-secondary btn-sm">打开 Google 授权页面</button>
+            <button id="btnCopyManualUrl" class="btn btn-ghost btn-sm">复制链接</button>
+          </div>
+          <div class="manual-step">
+            <span>2.</span>
+            <input id="manualCodeInput" type="text" placeholder="粘贴页面返回的 Authorization Code..." />
+            <button id="btnSubmitManualCode" class="btn btn-primary btn-sm">完成登录</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Authenticated Workspace -->
+    <div id="workspaceView" class="workspace hidden">
+      <!-- Navigation Tabs + Primary CTA -->
+      <nav class="subnav">
+        <div class="tabs">
+          <button class="tab active" data-tab="runtimes">
+            机器管理 &amp; 保活 <span class="tab-count" id="tabCountRuntimes">0</span>
+          </button>
+          <button class="tab" data-tab="tunnels">
+            端口转发 &amp; SSH 入口 <span class="tab-count" id="tabCountForwards">0</span>
+          </button>
+          <button class="tab" data-tab="logs">
+            运行日志 <span class="tab-count" id="tabCountLogs">0</span>
+          </button>
+        </div>
+        <div class="subnav-right">
+          <span class="sync-hint" id="lastSyncText">尚未同步</span>
+          <button id="btnOpenAssignModal" class="btn btn-primary">＋ 申请新机器</button>
+        </div>
+      </nav>
+
+      <!-- Summary Metric Strip -->
+      <section class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-label">在线机器</div>
+          <div class="metric-value-row">
+            <span class="metric-value" id="statRuntimes">0</span>
+            <span id="statPendingBadge" class="tag tag-blue hidden"></span>
+          </div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">保活运行中</div>
+          <div class="metric-value accent-green" id="statKeepAlive">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">活跃端口转发</div>
+          <div class="metric-value accent-blue" id="statForwards">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">SSH 本地入口</div>
+          <div class="metric-value accent-purple" id="statBridges">0</div>
+        </div>
+      </section>
+
+      <!-- TAB 1: Runtimes & Keep-Alive -->
+      <section id="panel-runtimes" class="tab-panel active">
+        <div id="assignErrorBanner" class="alert-banner alert-error hidden">
+          <div class="alert-content">
+            <strong>最近一次申请机器失败：</strong>
+            <span id="assignErrorText"></span>
+          </div>
+          <div class="inline-row">
+            <button id="btnViewErrorLog" class="btn btn-secondary btn-sm">查看详细日志</button>
+            <button id="btnDismissAssignErr" class="btn btn-ghost btn-sm">关闭</button>
+          </div>
+        </div>
+
+        <div id="runtimesList" class="runtime-grid"></div>
+        <div id="runtimesEmpty" class="empty-state hidden">
+          <div class="empty-icon">🖥️</div>
+          <h3>当前没有运行中的 Colab 机器</h3>
+          <p>点击右上角「申请新机器」，选择 CPU、GPU（T4 / L4 / G4 / A100 / H100）或 TPU（v5e1 / v6e1）即可快速分配实例。</p>
+          <button id="btnEmptyAssign" class="btn btn-primary mt-12">＋ 申请第一台机器</button>
+        </div>
+      </section>
+
+      <!-- TAB 2: Port Forwarding & SSH Bridges -->
+      <section id="panel-tunnels" class="tab-panel">
+        <div class="info-banner">
+          <div>
+            <strong>两种常用转发说明：</strong>
+            <span class="tag tag-blue">本地端口转发 -L</span> 将 Colab 内运行的服务（如 Jupyter / Gradio / vLLM / TensorBoard）映射到本机 <code>127.0.0.1:端口</code>，同一机器的多条转发<strong>共用 1 条 SSH 隧道</strong>不占额外配额；
+            <span class="tag tag-purple">SSH 本地入口</span> 开启本机 TCP 代理端口，供终端或 VS Code Remote-SSH 直连。
+          </div>
+        </div>
+
+        <!-- Create Port Forward Card -->
+        <div class="panel-card">
+          <div class="panel-card-header">
+            <h3>新建端口转发（多路复用 SSH 隧道）</h3>
+            <div class="preset-chips">
+              <span class="preset-label">常用预设：</span>
+              <button class="chip" data-preset="Jupyter,8888,8888">Jupyter 8888</button>
+              <button class="chip" data-preset="TensorBoard,6006,6006">TensorBoard 6006</button>
+              <button class="chip" data-preset="Gradio/WebUI,7860,7860">WebUI 7860</button>
+              <button class="chip" data-preset="API/vLLM,8000,8000">API 8000</button>
+            </div>
+          </div>
+          <form id="forwardForm" class="forward-form">
+            <div class="field">
+              <label>目标机器</label>
+              <select id="fwdEndpoint" required></select>
+            </div>
+            <div class="field">
+              <label>转发方向</label>
+              <select id="fwdMode">
+                <option value="local">本地转发 (-L) Colab → 本机</option>
+                <option value="remote">反向转发 (-R) 本机 → Colab</option>
+              </select>
+            </div>
+            <div class="field field-sm">
+              <label>本机端口</label>
+              <input id="fwdLocalPort" type="number" min="1" max="65535" value="8888" required />
+            </div>
+            <div class="field field-sm">
+              <label>Colab 端口</label>
+              <input id="fwdRemotePort" type="number" min="1" max="65535" value="8888" required />
+            </div>
+            <div class="field">
+              <label>备注名称（可选）</label>
+              <input id="fwdName" type="text" placeholder="如 Gradio WebUI" />
+            </div>
+            <div class="field field-btn">
+              <label>&nbsp;</label>
+              <button type="submit" class="btn btn-primary" id="btnStartForward">启动转发</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Active Forwards List -->
+        <div class="panel-card mt-16">
+          <div class="panel-card-header">
+            <h3>运行中的端口转发</h3>
+          </div>
+          <div id="forwardsContainer"></div>
+        </div>
+
+        <!-- SSH Local Bridges & Key Info -->
+        <div class="panel-card mt-16">
+          <div class="panel-card-header">
+            <h3>SSH 本地代理入口（终端 / VS Code Remote-SSH 直连）</h3>
+            <div class="key-pill" id="sshKeyInfo" title="自动管理的 Ed25519 密钥（Colab 仅接受 Ed25519 / ECDSA）">
+              🔑 Ed25519 密钥就绪
+            </div>
+          </div>
+          <div class="bridge-create-row">
+            <select id="bridgeEndpoint"></select>
+            <input id="bridgePort" type="number" min="0" max="65535" placeholder="本地端口（0 = 自动分配）" value="0" />
+            <button id="btnStartBridge" class="btn btn-secondary">开启本地 SSH 入口</button>
+            <button id="btnOpenTerminalQuick" class="btn btn-primary">一键打开终端</button>
+          </div>
+          <div id="bridgesContainer" class="mt-12"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Event Logs -->
+      <section id="panel-logs" class="tab-panel">
+        <div class="panel-card">
+          <div class="panel-card-header">
+            <div>
+              <h3>实时操作与 HTTP 诊断日志</h3>
+              <div class="hint mt-6" id="logFileHint">日志文件：加载中...</div>
+            </div>
+            <div class="inline-row">
+              <button id="btnCopyLogs" class="btn btn-secondary btn-sm">复制全部日志</button>
+              <button id="btnOpenLogDir" class="btn btn-secondary btn-sm">打开日志目录</button>
+              <button id="btnClearLogs" class="btn btn-ghost btn-sm">清空面板</button>
+            </div>
+          </div>
+          <div id="logList" class="log-console"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Modal: Assign New Runtime -->
+  <div id="assignModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>申请新的 Colab 机器（持续抢卡 · 无超时）</h2>
+        <button class="btn-icon-close" data-close="assignModal">✕</button>
+      </div>
+      <form id="assignForm" class="modal-body">
+        <div class="ccu-summary-bar" id="assignCcuBar">
+          <div class="ccu-summary-left">
+            <span class="ccu-summary-title">算力余额：<strong id="assignBalanceText">--</strong></span>
+          </div>
+          <div class="ccu-summary-right" id="assignEstimateText">选择规格查看预计可用时长</div>
+        </div>
+
+        <div class="field">
+          <label>算力类型</label>
+          <div class="segmented" id="variantGroup">
+            <button type="button" class="seg-btn active" data-variant="GPU">GPU</button>
+            <button type="button" class="seg-btn" data-variant="DEFAULT">CPU</button>
+            <button type="button" class="seg-btn" data-variant="TPU">TPU</button>
+          </div>
+        </div>
+
+        <div class="field" id="accField">
+          <label>加速器型号（含显存 · 参考单价 · 当前余额预计可用小时数）</label>
+          <div class="acc-grid" id="accGrid"></div>
+          <div class="hint">注：CCU 单价为 Colab 官方参考值，实际计费按实时消耗速率动态波动。</div>
+        </div>
+
+        <div class="field">
+          <label class="checkbox-row">
+            <input type="checkbox" id="assignHighRam" />
+            <span>启用高内存规格（High-RAM）</span>
+            <span class="hint" id="highRamHint">仅 CPU / T4 / A100 支持</span>
+          </label>
+        </div>
+
+        <div class="field-row">
+          <div class="field" style="flex: 1.2;">
+            <label>自定义别名（可选，仅保存在本地）</label>
+            <input id="assignAlias" type="text" placeholder="例如：训练卡-1 / ComfyUI" />
+          </div>
+          <div class="field" style="flex: 0.9;">
+            <label>持续重试间隔（不设过期时间）</label>
+            <select id="assignRetrySec">
+              <option value="10">10 秒</option>
+              <option value="15" selected>15 秒（推荐）</option>
+              <option value="30">30 秒</option>
+              <option value="60">60 秒</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <label class="checkbox-row">
+            <input type="checkbox" id="assignAutoKeep" checked />
+            <span>申请成功后自动开启保活</span>
+          </label>
+          <div class="inline-row">
+            <span class="hint">保活间隔</span>
+            <select id="assignKeepSec">
+              <option value="60">60 秒</option>
+              <option value="120" selected>120 秒</option>
+              <option value="180">180 秒</option>
+              <option value="300">300 秒</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="webhook-hint-bar">
+          <span id="assignWebhookStatus" class="hint">Webhook 通知未启用</span>
+          <button type="button" class="btn-link" id="btnAssignOpenSettings">前往设置配置 Webhook →</button>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="assignModal">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnConfirmAssign">开始持续申请</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Unified Settings -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>⚙ 应用设置</h2>
+        <button class="btn-icon-close" data-close="settingsModal">✕</button>
+      </div>
+      <form id="settingsForm" class="modal-body">
+        <div class="settings-section">
+          <div class="settings-section-title">Webhook 通知</div>
+          <div class="field">
+            <label class="checkbox-row">
+              <input type="checkbox" id="webhookEnabled" />
+              <span>申请到机器后自动发送 Webhook 通知</span>
+            </label>
+          </div>
+
+          <div class="field">
+            <label>Webhook URL</label>
+            <input id="webhookUrl" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+            <div class="hint">支持飞书、钉钉、企业微信、Discord、Slack 或自定义 JSON 接收接口。</div>
+          </div>
+
+          <div class="field">
+            <label>消息格式</label>
+            <select id="webhookFormat">
+              <option value="auto">自动识别（根据 URL 域名）</option>
+              <option value="generic">通用 JSON（Bark / n8n / 自定义）</option>
+              <option value="feishu">飞书 / Lark 机器人</option>
+              <option value="dingtalk">钉钉机器人</option>
+              <option value="wecom">企业微信机器人</option>
+              <option value="discord">Discord Webhook</option>
+              <option value="slack">Slack Incoming Webhook</option>
+            </select>
+          </div>
+
+          <div class="inline-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnTestWebhook">发送测试通知</button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">本地配置与密钥</div>
+          <div class="settings-kv">
+            <span class="hint">配置与日志目录</span>
+            <div class="inline-row">
+              <code id="settingsConfigDir" class="settings-path">--</code>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsOpenConfigDir">打开目录</button>
+            </div>
+          </div>
+          <div class="settings-kv">
+            <span class="hint">Ed25519 SSH 私钥</span>
+            <div class="inline-row">
+              <code id="settingsKeyPath" class="settings-path">--</code>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsCopyPubKey">复制公钥</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="settingsModal">取消</button>
+          <button type="submit" class="btn btn-primary">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Mount Google Drive -->
+  <div id="driveMountModal" class="modal-backdrop hidden">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2>挂载 Google Drive</h2>
+        <button class="btn-icon-close" data-close="driveMountModal">✕</button>
+      </div>
+      <form id="driveMountForm" class="modal-body">
+        <input type="hidden" id="driveTargetEndpoint" />
+        <div class="field">
+          <label>目标机器</label>
+          <input id="driveTargetLabel" type="text" readonly />
+        </div>
+        <div class="field">
+          <label>挂载路径</label>
+          <input id="driveMountPath" type="text" value="/content/drive" required />
+          <div class="hint">挂载后可在 <code>/content/drive/MyDrive</code> 访问你的云盘文件。</div>
+        </div>
+        <div class="field">
+          <label class="checkbox-row">
+            <input type="checkbox" id="driveForceRemount" />
+            <span>强制重新挂载（force_remount=True）</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="driveMountModal">取消</button>
+          <button type="submit" class="btn btn-primary">开始挂载</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Google Drive Interactive Authorization -->
+  <div id="driveAuthModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>批准 Google Drive 访问权限</h2>
+        <button class="btn-icon-close" data-close="driveAuthModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="driveAuthEndpoint" />
+        <div class="info-banner" style="margin-bottom:0">
+          已自动在默认浏览器打开 Google Drive 授权页面。<br />
+          <strong>重要提示：</strong>如果在浏览器中出现账号选择页，请务必选择与当前登录一致的账号（<code id="driveAuthAccount">--</code>）并点击允许，否则凭据传播会失败。
+        </div>
+        <div class="inline-row">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnDriveOpenAuth">再次打开授权页</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnDriveCopyAuth">复制授权链接</button>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger" id="btnDriveCancelAuth">取消挂载</button>
+          <button type="button" class="btn btn-primary" id="btnDriveConfirmAuth">✓ 我已完成授权，继续挂载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
