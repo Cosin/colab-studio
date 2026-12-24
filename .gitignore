@@ -1,0 +1,9 @@
+# Compiled binaries
+*.exe
+colab-studio
+
+# Logs and temporary files
+*.log
+*.log.old
+.DS_Store
+Thumbs.db
