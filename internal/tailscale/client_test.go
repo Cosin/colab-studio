@@ -19,6 +19,10 @@ func TestParseTagsAndSanitizeHostname(t *testing.T) {
 	if host != "colab-studio-gpu-t4-abc123" {
 		t.Fatalf("unexpected hostname: %q", host)
 	}
+	desc := SanitizeKeyDescription("Colab Studio: colab-t4-1234567890123456789012345678901234567890")
+	if strings.Contains(desc, ":") || len(desc) > 50 {
+		t.Fatalf("invalid sanitized description: %q (len=%d)", desc, len(desc))
+	}
 }
 
 func TestCreateAuthKeyOAuthFlow(t *testing.T) {

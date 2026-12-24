@@ -1225,7 +1225,7 @@ func (a *ColabApp) SetupTailscale(endpoint string) (AppState, error) {
 			a.broadcastState()
 		}
 
-		authKey, err := a.tsCli.CreateAuthKey(tsCtx, tsCfg, "Colab Studio: "+hostname)
+		authKey, err := a.tsCli.CreateAuthKey(tsCtx, tsCfg, "Colab Studio "+hostname)
 		if err != nil {
 			fail(err)
 			return

@@ -173,6 +173,33 @@ func (c *Client) FetchOAuthToken(ctx context.Context, clientID, clientSecret str
 	return parsed.AccessToken, nil
 }
 
+// SanitizeKeyDescription enforces Tailscale's /keys description rules:
+// only ASCII letters, digits, spaces, and hyphens, up to 50 characters.
+func SanitizeKeyDescription(raw string) string {
+	var b strings.Builder
+	lastSpace := false
+	for _, r := range strings.TrimSpace(raw) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-':
+			b.WriteRune(r)
+			lastSpace = false
+		case r == ' ' || r == '_' || r == ':' || r == '/':
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		}
+		if b.Len() >= 50 {
+			break
+		}
+	}
+	res := strings.TrimSpace(b.String())
+	if res == "" {
+		return "Colab Studio"
+	}
+	return res
+}
+
 // CreateAuthKey mints a single-use, preauthorized Tailscale auth key via the OAuth API.
 func (c *Client) CreateAuthKey(ctx context.Context, cfg Config, description string) (string, error) {
 	tags := ParseTags(cfg.Tags)
@@ -197,7 +224,7 @@ func (c *Client) CreateAuthKey(ctx context.Context, cfg Config, description stri
 			},
 		},
 		"expirySeconds": 600,
-		"description":   description,
+		"description":   SanitizeKeyDescription(description),
 	}
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
