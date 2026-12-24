@@ -19,6 +19,7 @@ import (
 	"colab-gui/internal/colab"
 	"colab-gui/internal/keepalive"
 	"colab-gui/internal/notify"
+	"colab-gui/internal/tailscale"
 	"colab-gui/internal/tunnel"
 )
 
@@ -75,6 +76,22 @@ type driveMountEntry struct {
 	confirmCh chan struct{}
 }
 
+// TailscaleState tracks Tailscale provisioning & node status for a single runtime.
+type TailscaleState struct {
+	Endpoint string `json:"endpoint"`
+	Status   string `json:"status"` // idle | connecting | connected | error
+	Stage    string `json:"stage,omitempty"`
+	IP       string `json:"ip,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	DNSName  string `json:"dnsName,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+type tailscaleEntry struct {
+	state  TailscaleState
+	cancel context.CancelFunc
+}
+
 // RuntimeView combines Colab assignment metadata with local keep-alive & tunnel status.
 type RuntimeView struct {
 	Endpoint        string                `json:"endpoint"`
@@ -89,6 +106,7 @@ type RuntimeView struct {
 	KeepAlive       *keepalive.Status     `json:"keepAlive,omitempty"`
 	SSHBridge       *tunnel.SSHBridgeInfo `json:"sshBridge,omitempty"`
 	Drive           *DriveMountState      `json:"drive,omitempty"`
+	Tailscale       *TailscaleState       `json:"tailscale,omitempty"`
 }
 
 // AppState is the complete snapshot pushed to the MyGo frontend.
@@ -98,6 +116,7 @@ type AppState struct {
 	AuthURL         string               `json:"authUrl,omitempty"`
 	User            *auth.UserInfo       `json:"user,omitempty"`
 	Webhook         notify.WebhookConfig `json:"webhook"`
+	Tailscale       tailscale.Config     `json:"tailscale"`
 	CCU             *colab.CCUInfo       `json:"ccu,omitempty"`
 	Runtimes        []RuntimeView        `json:"runtimes"`
 	PendingAssigns  []PendingAssign      `json:"pendingAssigns"`
@@ -119,6 +138,7 @@ type AssignRequest struct {
 	HighRAM          bool   `json:"highRam"`
 	AutoKeep         bool   `json:"autoKeep"`
 	KeepSec          int    `json:"keepSec"`
+	AutoTailscale    bool   `json:"autoTailscale"`
 	RetryIntervalSec int    `json:"retryIntervalSec"`
 }
 
@@ -133,8 +153,9 @@ type ForwardRequest struct {
 }
 
 type persistedSettings struct {
-	Aliases map[string]string    `json:"aliases"`
-	Webhook notify.WebhookConfig `json:"webhook"`
+	Aliases   map[string]string    `json:"aliases"`
+	Webhook   notify.WebhookConfig `json:"webhook"`
+	Tailscale tailscale.Config     `json:"tailscale"`
 }
 
 // EventSink receives real-time updates to broadcast to MyGo windows.
@@ -154,6 +175,7 @@ type ColabApp struct {
 
 	authMgr   *auth.Manager
 	colabCli  *colab.Client
+	tsCli     *tailscale.Client
 	keepMgr   *keepalive.Manager
 	tunnelMgr *tunnel.Manager
 	sink      EventSink
@@ -161,6 +183,7 @@ type ColabApp struct {
 	assignments     map[string]colab.Assignment
 	pendingAssigns  map[string]*pendingAssignEntry
 	driveMounts     map[string]*driveMountEntry
+	tailscaleNodes  map[string]*tailscaleEntry
 	assignSeq       atomic.Int64
 	lastAssignError string
 	ccu             *colab.CCUInfo
@@ -194,11 +217,13 @@ func NewColabApp(sink EventSink) (*ColabApp, error) {
 		settingsPath:   filepath.Join(configDir, "settings.json"),
 		logFilePath:    logPath,
 		logFile:        logFile,
-		settings:       persistedSettings{Aliases: make(map[string]string)},
+		settings:       persistedSettings{Aliases: make(map[string]string), Tailscale: tailscale.DefaultConfig()},
+		tsCli:          tailscale.NewClient(),
 		sink:           sink,
 		assignments:    make(map[string]colab.Assignment),
 		pendingAssigns: make(map[string]*pendingAssignEntry),
 		driveMounts:    make(map[string]*driveMountEntry),
+		tailscaleNodes: make(map[string]*tailscaleEntry),
 	}
 	app.loadSettings()
 
@@ -257,6 +282,12 @@ func (a *ColabApp) Close() {
 		}
 		delete(a.driveMounts, ep)
 	}
+	for ep, ts := range a.tailscaleNodes {
+		if ts.cancel != nil {
+			ts.cancel()
+		}
+		delete(a.tailscaleNodes, ep)
+	}
 	a.mu.Unlock()
 
 	if a.authMgr != nil {
@@ -289,6 +320,13 @@ func (a *ColabApp) GetState() AppState {
 	if webhookCfg.Format == "" {
 		webhookCfg.Format = "auto"
 	}
+	tsCfg := a.settings.Tailscale
+	if tsCfg.HostnamePrefix == "" {
+		tsCfg.HostnamePrefix = "colab"
+	}
+	if tsCfg.Tags == "" {
+		tsCfg.Tags = "tag:colab"
+	}
 	lastAssignErr := a.lastAssignError
 	var ccuCopy *colab.CCUInfo
 	if a.ccu != nil {
@@ -316,6 +354,10 @@ func (a *ColabApp) GetState() AppState {
 	driveMap := make(map[string]DriveMountState, len(a.driveMounts))
 	for ep, d := range a.driveMounts {
 		driveMap[ep] = d.state
+	}
+	tsMap := make(map[string]TailscaleState, len(a.tailscaleNodes))
+	for ep, ts := range a.tailscaleNodes {
+		tsMap[ep] = ts.state
 	}
 	a.mu.RUnlock()
 
@@ -363,6 +405,10 @@ func (a *ColabApp) GetState() AppState {
 			drCopy := dr
 			rv.Drive = &drCopy
 		}
+		if ts, ok := tsMap[as.Endpoint]; ok {
+			tsCopy := ts
+			rv.Tailscale = &tsCopy
+		}
 		runtimes = append(runtimes, rv)
 	}
 
@@ -377,6 +423,7 @@ func (a *ColabApp) GetState() AppState {
 		AuthURL:         authURL,
 		User:            user,
 		Webhook:         webhookCfg,
+		Tailscale:       tsCfg,
 		CCU:             ccuCopy,
 		Runtimes:        runtimes,
 		PendingAssigns:  pending,
@@ -481,6 +528,12 @@ func (a *ColabApp) Logout() (AppState, error) {
 		}
 		delete(a.driveMounts, ep)
 	}
+	for ep, ts := range a.tailscaleNodes {
+		if ts.cancel != nil {
+			ts.cancel()
+		}
+		delete(a.tailscaleNodes, ep)
+	}
 	a.mu.Unlock()
 
 	if err := a.authMgr.Logout(); err != nil {
@@ -539,6 +592,47 @@ func (a *ColabApp) TestWebhook(ctx context.Context, cfg notify.WebhookConfig) (s
 	if respText != "" {
 		msg += "：" + respText
 	}
+	a.addLog("success", msg)
+	return msg, nil
+}
+
+// SetTailscale saves and persists the Tailscale OAuth configuration from unified Settings.
+func (a *ColabApp) SetTailscale(cfg tailscale.Config) (AppState, error) {
+	cfg.ClientID = strings.TrimSpace(cfg.ClientID)
+	cfg.ClientSecret = strings.TrimSpace(cfg.ClientSecret)
+	cfg.Tags = strings.TrimSpace(cfg.Tags)
+	cfg.HostnamePrefix = strings.TrimSpace(cfg.HostnamePrefix)
+	if cfg.HostnamePrefix == "" {
+		cfg.HostnamePrefix = "colab"
+	}
+	if cfg.Tags == "" {
+		cfg.Tags = "tag:colab"
+	}
+	if cfg.Enabled && !cfg.IsConfigured() {
+		return a.GetState(), errors.New("开启自动接入 Tailscale 需填写 OAuth Client ID、Client Secret 和 ACL 标签（如 tag:colab）")
+	}
+	a.mu.Lock()
+	a.settings.Tailscale = cfg
+	a.mu.Unlock()
+	a.saveSettings()
+
+	if cfg.Enabled {
+		a.addLog("success", fmt.Sprintf("已启用 Tailscale OAuth 配置（tags=%s，ssh=%v，ephemeral=%v）", strings.Join(tailscale.ParseTags(cfg.Tags), ","), cfg.EnableSSH, cfg.Ephemeral))
+	} else {
+		a.addLog("info", "已保存 Tailscale 配置（自动接入未开启，可对单台机器手动点击接入）")
+	}
+	a.broadcastState()
+	return a.GetState(), nil
+}
+
+// TestTailscaleOAuth validates Tailscale OAuth Client ID & Secret against Tailscale API.
+func (a *ColabApp) TestTailscaleOAuth(ctx context.Context, cfg tailscale.Config) (string, error) {
+	if _, err := a.tsCli.FetchOAuthToken(ctx, cfg.ClientID, cfg.ClientSecret); err != nil {
+		a.addLog("error", "Tailscale OAuth 测试失败: "+err.Error())
+		return "", err
+	}
+	tags := tailscale.ParseTags(cfg.Tags)
+	msg := fmt.Sprintf("Tailscale OAuth 凭据验证通过（标签：%s）", strings.Join(tags, ", "))
 	a.addLog("success", msg)
 	return msg, nil
 }
@@ -722,6 +816,14 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 			a.keepMgr.Start(assigned.Endpoint, sec)
 		}
 
+		if req.AutoTailscale {
+			go func(ep string) {
+				if _, tsErr := a.SetupTailscale(ep); tsErr != nil {
+					a.addLog("error", fmt.Sprintf("自动配置 Tailscale 失败 [%s]: %v", ep, tsErr))
+				}
+			}(assigned.Endpoint)
+		}
+
 		if webhookCfg.Enabled && strings.TrimSpace(webhookCfg.URL) != "" {
 			go a.sendAssignWebhook(webhookCfg, *assigned, alias, attempts, elapsedSec, ccuCopy)
 		}
@@ -819,6 +921,12 @@ func (a *ColabApp) UnassignRuntime(ctx context.Context, endpoint string) (AppSta
 			d.cancel()
 		}
 		delete(a.driveMounts, endpoint)
+	}
+	if ts, ok := a.tailscaleNodes[endpoint]; ok {
+		if ts.cancel != nil {
+			ts.cancel()
+		}
+		delete(a.tailscaleNodes, endpoint)
 	}
 	a.mu.Unlock()
 	a.saveSettings()
@@ -1030,6 +1138,196 @@ func (a *ColabApp) UnmountDrive(ctx context.Context, endpoint string) (AppState,
 	return a.GetState(), nil
 }
 
+// SetupTailscale mints an ephemeral auth key via Tailscale OAuth and installs/starts
+// Tailscale in userspace-networking mode on the Colab runtime over the shared SSH tunnel.
+func (a *ColabApp) SetupTailscale(endpoint string) (AppState, error) {
+	if !a.authMgr.IsAuthenticated() {
+		return a.GetState(), errors.New("请先登录 Google 账号")
+	}
+	a.mu.RLock()
+	as, hasRuntime := a.assignments[endpoint]
+	alias := a.settings.Aliases[endpoint]
+	tsCfg := a.settings.Tailscale
+	webhookCfg := a.settings.Webhook
+	a.mu.RUnlock()
+
+	if !hasRuntime {
+		return a.GetState(), fmt.Errorf("未找到机器 %s，请先刷新机器列表", endpoint)
+	}
+	if !tsCfg.IsConfigured() {
+		return a.GetState(), errors.New("请先在顶部「⚙ 设置」中配置 Tailscale OAuth Client ID、Client Secret 和 ACL 标签")
+	}
+
+	label := alias
+	if label == "" {
+		suffix := endpoint
+		if len(suffix) > 12 {
+			suffix = suffix[len(suffix)-12:]
+		}
+		label = strings.ToLower(as.HardwareLabel()) + "-" + suffix
+	}
+	hostname := tailscale.SanitizeHostname(tsCfg.HostnamePrefix, label)
+
+	tsCtx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	entry := &tailscaleEntry{
+		state: TailscaleState{
+			Endpoint: endpoint,
+			Status:   "connecting",
+			Hostname: hostname,
+			Stage:    "正在通过 Tailscale OAuth 签发一次性 Auth Key...",
+		},
+		cancel: cancel,
+	}
+
+	a.mu.Lock()
+	if prev, exists := a.tailscaleNodes[endpoint]; exists && prev.cancel != nil {
+		prev.cancel()
+	}
+	a.tailscaleNodes[endpoint] = entry
+	a.mu.Unlock()
+
+	a.addLog("info", fmt.Sprintf("开始为 [%s] 配置 Tailscale（节点名=%s，tags=%s）...", endpoint, hostname, strings.Join(tailscale.ParseTags(tsCfg.Tags), ",")))
+	a.broadcastState()
+
+	go func() {
+		defer cancel()
+
+		setStage := func(stage string) {
+			a.mu.Lock()
+			if cur, ok := a.tailscaleNodes[endpoint]; ok && cur == entry {
+				cur.state.Stage = stage
+			}
+			a.mu.Unlock()
+			a.broadcastState()
+		}
+
+		fail := func(err error) {
+			a.mu.Lock()
+			cur, ok := a.tailscaleNodes[endpoint]
+			if !ok || cur != entry {
+				a.mu.Unlock()
+				return
+			}
+			cur.cancel = nil
+			if errors.Is(err, context.Canceled) {
+				delete(a.tailscaleNodes, endpoint)
+				a.mu.Unlock()
+				a.addLog("warn", "已取消配置 Tailscale ["+endpoint+"]")
+				a.broadcastState()
+				return
+			}
+			cur.state.Status = "error"
+			cur.state.Stage = ""
+			cur.state.Error = err.Error()
+			a.mu.Unlock()
+			a.addLog("error", fmt.Sprintf("配置 Tailscale 失败 [%s]: %v", endpoint, err))
+			a.emitNotice("error", "配置 Tailscale 失败："+err.Error())
+			a.broadcastState()
+		}
+
+		authKey, err := a.tsCli.CreateAuthKey(tsCtx, tsCfg, "Colab Studio: "+hostname)
+		if err != nil {
+			fail(err)
+			return
+		}
+
+		setStage("正在通过 SSH 安装并启动 Tailscale（userspace 模式）...")
+		cmd := tailscale.BuildSetupCommand(hostname, tsCfg.EnableSSH)
+
+		var out string
+		for attempt := 1; attempt <= 2; attempt++ {
+			out, err = a.tunnelMgr.RunCommand(tsCtx, endpoint, authKey+"\n", cmd)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, context.Canceled) || attempt == 2 {
+				break
+			}
+			// Newly provisioned runtimes may need a couple seconds before sshd accepts connections.
+			setStage("SSH 尚未就绪，3 秒后重试连接并启动 Tailscale...")
+			select {
+			case <-tsCtx.Done():
+				err = tsCtx.Err()
+				break
+			case <-time.After(3 * time.Second):
+			}
+		}
+		if err != nil {
+			detail := strings.TrimSpace(out)
+			if len(detail) > 260 {
+				detail = detail[len(detail)-260:]
+			}
+			if detail != "" {
+				fail(fmt.Errorf("%v (%s)", err, detail))
+			} else {
+				fail(err)
+			}
+			return
+		}
+
+		node, err := tailscale.ParseSetupOutput(out)
+		if err != nil {
+			fail(err)
+			return
+		}
+
+		a.mu.Lock()
+		cur, ok := a.tailscaleNodes[endpoint]
+		if !ok || cur != entry {
+			a.mu.Unlock()
+			return
+		}
+		cur.cancel = nil
+		cur.state.Status = "connected"
+		cur.state.Stage = ""
+		cur.state.Error = ""
+		cur.state.IP = node.IP
+		if node.Hostname != "" {
+			cur.state.Hostname = node.Hostname
+		}
+		cur.state.DNSName = node.DNSName
+		a.mu.Unlock()
+
+		a.addLog("success", fmt.Sprintf("Tailscale 已上线 [%s] -> IP: %s (Host: %s)", endpoint, node.IP, node.DNSName))
+		a.emitNotice("success", fmt.Sprintf("Tailscale 已上线：%s（%s）", node.IP, node.Hostname))
+		a.broadcastState()
+
+		if webhookCfg.Enabled && strings.TrimSpace(webhookCfg.URL) != "" {
+			go func() {
+				ctx, cxl := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cxl()
+				msg := fmt.Sprintf("机器：%s (%s)\nTailscale IP：%s\nMagicDNS：%s", endpoint, as.HardwareLabel(), node.IP, node.DNSName)
+				if _, _, wErr := notify.Send(ctx, webhookCfg, notify.Payload{
+					Event:    "tailscale.connected",
+					Title:    fmt.Sprintf("🌐 Colab %s 已接入 Tailscale", as.HardwareLabel()),
+					Message:  msg,
+					Endpoint: endpoint,
+					Alias:    alias,
+					Hardware: as.HardwareLabel(),
+				}); wErr != nil {
+					a.addLog("warn", "Tailscale 上线 Webhook 通知发送失败: "+wErr.Error())
+				}
+			}()
+		}
+	}()
+
+	return a.GetState(), nil
+}
+
+// CancelTailscale cancels an in-flight Tailscale setup task.
+func (a *ColabApp) CancelTailscale(endpoint string) AppState {
+	a.mu.Lock()
+	if ts, ok := a.tailscaleNodes[endpoint]; ok {
+		if ts.cancel != nil {
+			ts.cancel()
+		}
+		delete(a.tailscaleNodes, endpoint)
+	}
+	a.mu.Unlock()
+	a.broadcastState()
+	return a.GetState()
+}
+
 // StartKeepAlive starts periodic keep-alive pings for a runtime.
 func (a *ColabApp) StartKeepAlive(endpoint string, intervalSec int) (AppState, error) {
 	if endpoint == "" {
@@ -1190,12 +1488,21 @@ func (a *ColabApp) loadSettings() {
 	if err != nil {
 		return
 	}
-	var s persistedSettings
+	s := persistedSettings{
+		Aliases:   make(map[string]string),
+		Tailscale: tailscale.DefaultConfig(),
+	}
 	if err := json.Unmarshal(data, &s); err != nil {
 		return
 	}
 	if s.Aliases == nil {
 		s.Aliases = make(map[string]string)
+	}
+	if s.Tailscale.Tags == "" {
+		s.Tailscale.Tags = "tag:colab"
+	}
+	if s.Tailscale.HostnamePrefix == "" {
+		s.Tailscale.HostnamePrefix = "colab"
 	}
 	a.settings = s
 }

@@ -329,6 +329,14 @@
           </div>
         </div>
 
+        <div class="field-row">
+          <label class="checkbox-row">
+            <input type="checkbox" id="assignAutoTailscale" />
+            <span>申请成功后自动接入 Tailscale</span>
+          </label>
+          <button type="button" class="btn-link" id="btnAssignOpenTailscale">配置 Tailscale OAuth →</button>
+        </div>
+
         <div class="webhook-hint-bar">
           <span id="assignWebhookStatus" class="hint">Webhook 通知未启用</span>
           <button type="button" class="btn-link" id="btnAssignOpenSettings">前往设置配置 Webhook →</button>
@@ -380,6 +388,54 @@
 
           <div class="inline-row">
             <button type="button" class="btn btn-secondary btn-sm" id="btnTestWebhook">发送测试通知</button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">Tailscale OAuth（组网与直连）</div>
+          <div class="field">
+            <label class="checkbox-row">
+              <input type="checkbox" id="tsEnabled" />
+              <span>申请新机器后默认自动安装并接入 Tailscale</span>
+            </label>
+          </div>
+
+          <div class="field-row">
+            <div class="field" style="flex: 1;">
+              <label>OAuth Client ID</label>
+              <input id="tsClientId" type="text" placeholder="例如 k123456CNTRL" />
+            </div>
+            <div class="field" style="flex: 1.3;">
+              <label>OAuth Client Secret</label>
+              <input id="tsClientSecret" type="password" placeholder="tskey-client-..." />
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field" style="flex: 1;">
+              <label>ACL 标签（OAuth 必填）</label>
+              <input id="tsTags" type="text" placeholder="tag:colab" />
+            </div>
+            <div class="field" style="flex: 1;">
+              <label>节点主机名前缀</label>
+              <input id="tsHostnamePrefix" type="text" placeholder="colab" />
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label class="checkbox-row">
+              <input type="checkbox" id="tsEnableSsh" checked />
+              <span>启用 Tailscale SSH (--ssh)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="tsEphemeral" checked />
+              <span>临时节点 Ephemeral（释放后自动清理）</span>
+            </label>
+          </div>
+
+          <div class="inline-row" style="justify-content: space-between; flex-wrap: wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnTestTailscale">测试 OAuth 凭据</button>
+            <span class="hint">在 Tailscale Admin → OAuth clients 勾选 Devices Core / Auth Keys 写权限并绑定对应 tag</span>
           </div>
         </div>
 

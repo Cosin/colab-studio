@@ -7,6 +7,7 @@
     authUrl: "",
     user: null,
     webhook: { enabled: false, url: "", format: "auto" },
+    tailscale: { enabled: false, clientId: "", clientSecret: "", tags: "tag:colab", hostnamePrefix: "colab", enableSsh: true, ephemeral: true },
     ccu: null,
     runtimes: [],
     pendingAssigns: [],
@@ -136,10 +137,14 @@
   function render() {
     // Topbar settings & config dir indicators
     const whOn = Boolean(state.webhook?.enabled && state.webhook?.url);
-    $("settingsDot").className = "dot " + (whOn ? "dot-green" : "");
-    $("btnSettings").title = whOn
-      ? "应用设置（Webhook 通知已开启）"
-      : "应用设置（Webhook 通知 / 配置目录 / SSH 密钥）";
+    const tsOn = Boolean(state.tailscale?.enabled && state.tailscale?.clientId && state.tailscale?.clientSecret);
+    $("settingsDot").className = "dot " + (whOn || tsOn ? "dot-green" : "");
+    const activeHints = [];
+    if (whOn) activeHints.push("Webhook 已开");
+    if (tsOn) activeHints.push("Tailscale 自动接入已开");
+    $("btnSettings").title = activeHints.length > 0
+      ? `应用设置（${activeHints.join(" · ")}）`
+      : "应用设置（Webhook 通知 / Tailscale OAuth / 配置目录）";
     if (state.configDir) {
       $("btnConfigDir").title = "打开配置与日志目录：" + state.configDir;
       $("settingsConfigDir").textContent = state.configDir;
@@ -301,6 +306,8 @@
       const displayName = rt.alias || rt.endpoint;
       const dr = rt.drive;
       const drStatus = dr?.status || "idle";
+      const ts = rt.tailscale;
+      const tsStatus = ts?.status || "idle";
       let driveBadge = "";
       if (drStatus === "mounted") {
         driveBadge = `<span class="tag tag-green">📁 Drive: ${escapeHTML(dr.mountPath || "/content/drive")}</span>`;
@@ -308,6 +315,48 @@
         driveBadge = `<span class="tag tag-blue">📁 Drive 处理中</span>`;
       } else if (drStatus === "awaiting_auth") {
         driveBadge = `<span class="tag tag-hm">🔑 等待 Drive 授权</span>`;
+      }
+
+      let tsBadge = "";
+      if (tsStatus === "connected" && ts.ip) {
+        tsBadge = `<span class="tag tag-green" title="${escapeHTML(ts.dnsName || ts.hostname || "")}">🌐 TS: ${escapeHTML(ts.ip)}</span>`;
+      } else if (tsStatus === "connecting") {
+        tsBadge = `<span class="tag tag-blue">🌐 Tailscale 接入中</span>`;
+      }
+
+      let tsBarHTML = "";
+      if (tsStatus === "connecting") {
+        tsBarHTML = `
+          <div class="drive-bar">
+            <div class="inline-row">
+              <div class="spinner" style="width:16px;height:16px;border-width:2px;margin:0"></div>
+              <span>${escapeHTML(ts.stage || "正在安装并接入 Tailscale...")}</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-action="ts-cancel" data-ep="${escapeHTML(rt.endpoint)}">取消</button>
+          </div>
+        `;
+      } else if (tsStatus === "connected" && ts.ip) {
+        tsBarHTML = `
+          <div class="drive-bar">
+            <div class="inline-row" style="flex-wrap:wrap">
+              <span class="dot dot-green"></span>
+              <strong>Tailscale：</strong>
+              <code>${escapeHTML(ts.ip)}</code>
+              ${ts.dnsName ? `<code title="MagicDNS">${escapeHTML(ts.dnsName)}</code>` : ""}
+            </div>
+            <div class="inline-row">
+              <button class="btn btn-secondary btn-sm" data-action="ts-copy-ip" data-ip="${escapeHTML(ts.ip)}">复制 IP</button>
+              ${ts.dnsName ? `<button class="btn btn-ghost btn-sm" data-action="ts-copy-dns" data-dns="${escapeHTML(ts.dnsName)}">复制域名</button>` : ""}
+            </div>
+          </div>
+        `;
+      } else if (tsStatus === "error" && ts.error) {
+        tsBarHTML = `
+          <div class="drive-bar drive-err">
+            <span>Tailscale 接入失败：${escapeHTML(ts.error)}</span>
+            <button class="btn btn-secondary btn-sm" data-action="ts-setup" data-ep="${escapeHTML(rt.endpoint)}">重试</button>
+          </div>
+        `;
       }
 
       let driveBarHTML = "";
@@ -350,6 +399,7 @@
                 ${rt.sshConnected ? '<span class="tag tag-green">SSH 隧道已连</span>' : ""}
                 ${rt.sshBridge?.running ? `<span class="tag tag-blue">本地 SSH :${rt.sshBridge.localPort}</span>` : ""}
                 ${driveBadge}
+                ${tsBadge}
               </div>
               <div class="rt-title-row">
                 <span class="rt-name">${escapeHTML(displayName)}</span>
@@ -366,6 +416,7 @@
           </div>
 
           ${driveBarHTML}
+          ${tsBarHTML}
 
           <div class="keepalive-bar">
             <div class="keepalive-top">
@@ -412,6 +463,9 @@
                     ? `<button class="btn btn-primary btn-sm" data-action="drive-auth-open" data-ep="${escapeHTML(rt.endpoint)}">🔑 继续 Drive 授权</button>`
                     : `<button class="btn btn-secondary btn-sm" data-action="drive-mount" data-ep="${escapeHTML(rt.endpoint)}" ${drStatus === "mounting" || drStatus === "unmounting" ? "disabled" : ""}>📁 挂载 Drive</button>`
               }
+              <button class="btn btn-secondary btn-sm" data-action="ts-setup" data-ep="${escapeHTML(rt.endpoint)}" ${tsStatus === "connecting" ? "disabled" : ""}>
+                ${tsStatus === "connected" ? "🔄 重连 Tailscale" : "🌐 接入 Tailscale"}
+              </button>
             </div>
           </div>
         </article>
@@ -608,12 +662,18 @@
       $("assignEstimateText").textContent = `${cur.label} 参考单价 ≈ ${curRate.toFixed(2)} CCU/h`;
     }
 
-    // Update webhook hint inside modal
+    // Update webhook & Tailscale hints inside modal
     const wh = state.webhook;
     if (wh && wh.enabled && wh.url) {
       $("assignWebhookStatus").textContent = `✓ 已启用 Webhook 通知（申请成功后自动推送）`;
     } else {
       $("assignWebhookStatus").textContent = "Webhook 通知未启用（申请成功后仅弹窗提示）";
+    }
+    const tsReady = Boolean(state.tailscale?.clientId && state.tailscale?.clientSecret && state.tailscale?.tags);
+    const tsBox = $("assignAutoTailscale");
+    tsBox.disabled = !tsReady;
+    if (!tsReady) {
+      tsBox.checked = false;
     }
   }
 
@@ -673,12 +733,23 @@
       $("webhookEnabled").checked = Boolean(wh.enabled);
       $("webhookUrl").value = wh.url || "";
       $("webhookFormat").value = wh.format || "auto";
+
+      const ts = state.tailscale || {};
+      $("tsEnabled").checked = Boolean(ts.enabled);
+      $("tsClientId").value = ts.clientId || "";
+      $("tsClientSecret").value = ts.clientSecret || "";
+      $("tsTags").value = ts.tags || "tag:colab";
+      $("tsHostnamePrefix").value = ts.hostnamePrefix || "colab";
+      $("tsEnableSsh").checked = ts.enableSsh !== false;
+      $("tsEphemeral").checked = ts.ephemeral !== false;
+
       if (state.configDir) $("settingsConfigDir").textContent = state.configDir;
       if (state.sshKeyPath) $("settingsKeyPath").textContent = state.sshKeyPath;
       openModal("settingsModal");
     };
     $("btnSettings").addEventListener("click", openSettingsModal);
     $("btnAssignOpenSettings").addEventListener("click", openSettingsModal);
+    $("btnAssignOpenTailscale").addEventListener("click", openSettingsModal);
 
     // Open config & log directory
     const openConfigDir = async () => {
@@ -695,20 +766,45 @@
       if (state.sshPublicKey) copyText(state.sshPublicKey, "Ed25519 公钥");
     });
 
+    const readTailscaleForm = () => ({
+      enabled: $("tsEnabled").checked,
+      clientId: $("tsClientId").value.trim(),
+      clientSecret: $("tsClientSecret").value.trim(),
+      tags: $("tsTags").value.trim() || "tag:colab",
+      hostnamePrefix: $("tsHostnamePrefix").value.trim() || "colab",
+      enableSsh: $("tsEnableSsh").checked,
+      ephemeral: $("tsEphemeral").checked,
+    });
+
     $("settingsForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        applyState(
-          await call("SetWebhook", {
-            enabled: $("webhookEnabled").checked,
-            url: $("webhookUrl").value.trim(),
-            format: $("webhookFormat").value,
-          })
-        );
+        await call("SetWebhook", {
+          enabled: $("webhookEnabled").checked,
+          url: $("webhookUrl").value.trim(),
+          format: $("webhookFormat").value,
+        });
+        const next = await call("SetTailscale", readTailscaleForm());
+        applyState(next);
         closeModal("settingsModal");
         toast("设置已保存", "success");
       } catch (err) {
         toast(errMsg(err), "error");
+      }
+    });
+
+    $("btnTestTailscale").addEventListener("click", async () => {
+      const btn = $("btnTestTailscale");
+      btn.disabled = true;
+      btn.textContent = "验证中...";
+      try {
+        const msg = await call("TestTailscaleOAuth", readTailscaleForm());
+        toast(msg || "Tailscale OAuth 验证通过！", "success");
+      } catch (err) {
+        toast(errMsg(err), "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "测试 OAuth 凭据";
       }
     });
 
@@ -792,6 +888,8 @@
 
     // Assign modal
     const openAssign = () => {
+      const tsReady = Boolean(state.tailscale?.clientId && state.tailscale?.clientSecret && state.tailscale?.tags);
+      $("assignAutoTailscale").checked = Boolean(state.tailscale?.enabled && tsReady);
       renderAcceleratorPicker();
       openModal("assignModal");
     };
@@ -827,6 +925,7 @@
           highRam: $("assignHighRam").checked,
           autoKeep: $("assignAutoKeep").checked,
           keepSec: Number($("assignKeepSec").value || 120),
+          autoTailscale: $("assignAutoTailscale").checked,
           retryIntervalSec: Number($("assignRetrySec").value || 15),
         });
         $("assignAlias").value = "";
@@ -914,6 +1013,16 @@
           btn.disabled = true;
           applyState(await call("UnmountDrive", ep));
           toast("已卸载 Google Drive", "success");
+        } else if (action === "ts-setup") {
+          btn.disabled = true;
+          applyState(await call("SetupTailscale", ep));
+          toast("已开始为机器配置 Tailscale...", "info");
+        } else if (action === "ts-cancel") {
+          applyState(await call("CancelTailscale", ep));
+        } else if (action === "ts-copy-ip") {
+          copyText(btn.dataset.ip || "", "Tailscale IP");
+        } else if (action === "ts-copy-dns") {
+          copyText(btn.dataset.dns || "", "MagicDNS 域名");
         }
       } catch (err) {
         toast(errMsg(err), "error");

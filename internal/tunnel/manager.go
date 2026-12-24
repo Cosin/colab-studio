@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -159,6 +160,55 @@ func (m *Manager) SendSSHKeepAlive(endpoint string) bool {
 		return false
 	}
 	return true
+}
+
+// RunCommand executes a shell command on the Colab runtime over the shared SSH connection.
+// Optional stdinData is fed to the remote command's stdin (useful for passing secrets safely).
+func (m *Manager) RunCommand(ctx context.Context, endpoint, stdinData, command string) (string, error) {
+	client, err := m.getOrDialSSH(ctx, endpoint)
+	if err != nil {
+		return "", err
+	}
+
+	sess, err := client.NewSession()
+	if err != nil {
+		// Retry once with a fresh shared SSH connection if the existing one became stale.
+		m.mu.Lock()
+		old := m.sessions[endpoint]
+		m.mu.Unlock()
+		if old != nil {
+			m.dropSession(endpoint, old)
+		}
+		client, err = m.getOrDialSSH(ctx, endpoint)
+		if err != nil {
+			return "", err
+		}
+		sess, err = client.NewSession()
+		if err != nil {
+			return "", fmt.Errorf("创建 SSH 会话失败: %w", err)
+		}
+	}
+	defer sess.Close()
+
+	if stdinData != "" {
+		sess.Stdin = strings.NewReader(stdinData)
+	}
+	var out bytes.Buffer
+	sess.Stdout = &out
+	sess.Stderr = &out
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.Run(command)
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = sess.Close()
+		return out.String(), ctx.Err()
+	case err := <-done:
+		return out.String(), err
+	}
 }
 
 func (m *Manager) getOrDialSSH(ctx context.Context, endpoint string) (*ssh.Client, error) {

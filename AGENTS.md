@@ -8,10 +8,10 @@
 
 - **应用名称**：Colab Studio（Go Module：`colab-gui`）
 - **技术栈**：Go `1.27.4`（`CGO_ENABLED=0`） + [MyGo](https://github.com/egoist/mygo) (`v1.0.0-beta.15`，Windows 使用系统 WebView2) + 原生 HTML/CSS/JS（`//go:embed all:web`，零 Node 构建步骤）
-- **初始版本**：`v1.0.0`
+- **当前版本**：`v1.0.1`
 - **版本迭代规范**：遵循语义化版本；**后续小功能迭代与修复默认递增第三位补丁号**（`1.0.0` → `1.0.1` → `1.0.2` ...）。主/次版本号仅在重大架构变化时提升。
 - **核心边界（明确做什么 / 不做什么）**：
-  - **负责**：Google OAuth2 登录、Colab 机器申请（无超时持续抢卡 + 孤儿机接管）、算力 CCU 展示、定时保活、纯 Go 挂载/卸载 Google Drive、多路复用 SSH 端口转发（`-L` / `-R`）、本地 SSH 代理网关与一键开终端、Webhook 通知、本地配置与 HTTP 诊断日志落盘。
+  - **负责**：Google OAuth2 登录、Colab 机器申请（无超时持续抢卡 + 孤儿机接管）、算力 CCU 展示、定时保活、纯 Go 挂载/卸载 Google Drive、多路复用 SSH 端口转发（`-L` / `-R`）、本地 SSH 代理网关与一键开终端、Tailscale OAuth 自动组网、Webhook 通知、本地配置与 HTTP 诊断日志落盘。
   - **暂不做**：不把具体大模型部署逻辑（vLLM / ComfyUI / TTS 等）硬编码进本软件；模型部署优先通过暴露的本地 SSH 入口外部完成（未来如需扩展，可优先做轻量的「申请后执行自定义 Shell 模板」而非硬编码模型栈）。
   - **不做自定义代理设置界面**：已移除应用内代理输入框与 `SetProxy` 配置，HTTP 客户端默认使用标准 `http.ProxyFromEnvironment` 跟随系统环境变量。
 
@@ -52,10 +52,13 @@ colab-gui/
 │   ├── keepalive/
 │   │   ├── manager.go               # 按机器独立心跳协程、SSH 心跳联动、404 自动停止
 │   │   └── manager_test.go          # 保活启停与 404 自动停止单测
+│   ├── tailscale/
+│   │   ├── client.go                # Tailscale OAuth 换 token + 签发一次性 Ephemeral Auth Key + Colab userspace 启动脚本
+│   │   └── client_test.go           # OAuth 签发、状态解析与脚本安全性单测
 │   ├── tunnel/
 │   │   ├── key.go                   # 自动生成/加载 Ed25519 密钥，Windows 下自动 icacls 加固权限
 │   │   ├── wsconn.go                # /colab/ssh WebSocket -> net.Conn 封装（严格不发 Origin 头）
-│   │   ├── manager.go               # 单连接多路复用端口转发（-L/-R）、本地 SSH TCP 网关、一键开终端
+│   │   ├── manager.go               # 单连接多路复用端口转发（-L/-R）、共享 SSH 执行命令、本地 SSH TCP 网关
 │   │   └── manager_test.go          # 密钥与 WebSocket URL 单测
 │   ├── notify/
 │   │   ├── webhook.go               # Webhook 通知（自动识别飞书/钉钉/企微/Discord/Slack/通用 JSON）
@@ -102,7 +105,12 @@ colab-gui/
 - 复用或启动 `/api/kernels` 的 `python3` kernel，连接 `wss://<runtime_host>/api/kernels/<id>/channels?session_id=...&colab-runtime-proxy-token=...` 执行 `drive.mount(...)`。
 - 拦截 `msg_type == "colab_request"` 且 `authType == "dfs_ephemeral"` 的消息，依次调用 `/tun/m/credentials-propagation/<endpoint>`（`GET` 取 XSRF → `POST dryrun=true` 检查或返回 `unauthorized_redirect_uri` 引导浏览器授权 → `POST dryrun=false` 下发凭据），最后**无论成功失败都必须回发 `stdin` 通道的 `input_reply` (`type: "colab_reply"`)**，防止 Kernel 永久卡死。
 
-### 4.4 本地数据目录与日志
+### 4.4 Tailscale OAuth 自动组网（Colab Userspace 模式）
+- 统一在顶部「⚙ 设置」中保存 Tailscale OAuth Client ID、Client Secret、ACL 标签（OAuth 签发 Auth Key 必填，如 `tag:colab`）、主机名前缀、是否开启 `--ssh` 与 `ephemeral`；
+- 通过 `POST /api/v2/oauth/token` + `POST /api/v2/tailnet/-/keys` 动态签发**一次性、预授权、带标签的短期 Auth Key**，并通过共享 SSH 会话的 `stdin` 传给远端脚本（避免暴露在命令行参数与日志中）；
+- 因 Google Colab 容器无 `/dev/net/tun` 且无 `systemd`，脚本从 `pkgs.tailscale.com/stable/?mode=json` 拉取最新 Linux amd64 静态二进制，并以 `tailscaled --tun=userspace-networking --socket=/tmp/tailscaled.sock` 后台常驻运行，支持申请成功后自动接入或对已有机器手动一键接入，上线后显示 Tailscale IP / MagicDNS 并可选发 Webhook 通知。
+
+### 4.5 本地数据目录与日志
 - 所有持久化数据位于 `os.UserConfigDir()/colab-gui`（Windows 默认为 `%AppData%\colab-gui\`）：
   - `token.json`：Google OAuth2 Token 与用户信息
   - `settings.json`：机器别名与 Webhook 配置
