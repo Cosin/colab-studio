@@ -239,7 +239,8 @@ func (c *Client) doRequest(
 	}
 	started := time.Now()
 	resp, err := client.Do(req)
-	elapsed := time.Since(started).Round(time.Millisecond)
+	rawElapsed := time.Since(started)
+	elapsed := rawElapsed.Round(time.Millisecond)
 	if err != nil {
 		c.logf("error", "HTTP %s %s 失败 (%s): %v", method, u.Path, elapsed, err)
 		return nil, fmt.Errorf("请求 Colab 失败（请检查网络/代理）: %w", err)
@@ -261,7 +262,7 @@ func (c *Client) doRequest(
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       cleanBody,
-			Elapsed:    elapsed,
+			Elapsed:    rawElapsed,
 		}
 	}
 
@@ -596,7 +597,7 @@ func isFast503(err error) bool {
 	if !errors.As(err, &reqErr) {
 		return false
 	}
-	return reqErr.StatusCode == http.StatusServiceUnavailable && reqErr.Elapsed > 0 && reqErr.Elapsed < 5*time.Second
+	return reqErr.StatusCode == http.StatusServiceUnavailable && reqErr.Elapsed >= 0 && reqErr.Elapsed < 5*time.Second
 }
 
 func isRetryableAssignError(err error) bool {
