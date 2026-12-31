@@ -173,6 +173,7 @@ type AssignRequest struct {
 	KeepSec          int    `json:"keepSec"`
 	AutoTailscale    bool   `json:"autoTailscale"`
 	AutoNotebookPath string `json:"autoNotebookPath"`
+	Persistent       bool   `json:"persistent"`
 	RetryIntervalSec int    `json:"retryIntervalSec"`
 }
 
@@ -771,12 +772,13 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 		hardware = "CPU"
 	}
 	useHighRAM := req.HighRAM && colab.SupportsHighRAM(acc)
+	persistent := req.Persistent
 	retrySec := req.RetryIntervalSec
 	if retrySec <= 0 {
-		retrySec = 15
+		retrySec = 30
 	}
-	if retrySec < 5 {
-		retrySec = 5
+	if retrySec < 30 {
+		retrySec = 30
 	}
 	if retrySec > 300 {
 		retrySec = 300
@@ -786,6 +788,11 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 	assignCtx, cancel := context.WithCancel(context.Background())
 	startedAt := time.Now()
 
+	initialStage := "正在提交安全单次申请（0 重试）..."
+	if persistent {
+		initialStage = "正在提交持续抢卡任务（已启用风控熔断）..."
+	}
+
 	entry := &pendingAssignEntry{
 		info: PendingAssign{
 			ID:               id,
@@ -794,10 +801,10 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 			Accelerator:      string(acc),
 			Hardware:         hardware,
 			HighRAM:          useHighRAM,
-			Persistent:       true,
+			Persistent:       persistent,
 			RetryIntervalSec: retrySec,
 			Attempt:          1,
-			Stage:            "正在提交持续申请任务...",
+			Stage:            initialStage,
 			StartedAt:        startedAt,
 		},
 		cancel: cancel,
@@ -808,7 +815,11 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 	a.pendingAssigns[id] = entry
 	a.mu.Unlock()
 
-	a.addLog("info", fmt.Sprintf("开始持续申请机器 [%s]：规格=%s，高内存=%v，重试间隔=%ds（无超时限制，直到成功或手动取消）", id, hardware, useHighRAM, retrySec))
+	if persistent {
+		a.addLog("info", fmt.Sprintf("开始持续抢卡 [%s]：规格=%s，高内存=%v，重试间隔=%ds（已开启 outcome=5 / 秒回503 熔断）", id, hardware, useHighRAM, retrySec))
+	} else {
+		a.addLog("info", fmt.Sprintf("开始安全单次申请 [%s]：规格=%s，高内存=%v（0 自动重试）", id, hardware, useHighRAM))
+	}
 	a.broadcastState()
 
 	go func() {
@@ -821,7 +832,7 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 			Variant:          variant,
 			Accelerator:      acc,
 			HighRAM:          useHighRAM,
-			Persistent:       true,
+			Persistent:       persistent,
 			RetryIntervalSec: retrySec,
 			OnProgress: func(attempt int, stage string, lastErr string) {
 				finalAttempt.Store(int64(attempt))
@@ -849,10 +860,14 @@ func (a *ColabApp) AssignRuntime(req AssignRequest) (AppState, error) {
 				return
 			}
 			a.lastAssignError = fmt.Sprintf("申请 %s 失败：%s", hardware, err.Error())
+			whCfg := a.settings.Webhook
 			a.mu.Unlock()
 			a.addLog("error", fmt.Sprintf("申请机器失败 (%s): %s", hardware, err.Error()))
 			a.emitNotice("error", fmt.Sprintf("申请 %s 失败：%s", hardware, err.Error()))
 			a.broadcastState()
+			if colab.IsAccountRestricted(err) && whCfg.Enabled && strings.TrimSpace(whCfg.URL) != "" {
+				go a.sendRiskWebhook(whCfg, hardware, err.Error())
+			}
 			return
 		}
 
@@ -952,6 +967,19 @@ func (a *ColabApp) sendAssignWebhook(
 		return
 	}
 	a.addLog("success", fmt.Sprintf("已发送 Webhook 通知（HTTP %d）", code))
+}
+
+func (a *ColabApp) sendRiskWebhook(cfg notify.WebhookConfig, hardware, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, _, err := notify.Send(ctx, cfg, notify.Payload{
+		Event:    "account.restricted",
+		Title:    "🚨 Colab 账号限制告警（outcome=5）",
+		Message:  fmt.Sprintf("申请规格：%s\n详情：%s\n请立即打开 https://colab.research.google.com/ 检查账号状态，切勿继续重试。", hardware, reason),
+		Hardware: hardware,
+	}); err != nil {
+		a.addLog("warn", "风控告警 Webhook 发送失败: "+err.Error())
+	}
 }
 
 // CancelAssign cancels an in-flight runtime allocation by ID.

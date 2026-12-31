@@ -180,3 +180,125 @@ func TestAssignRecoversOrphanVMAfter503(t *testing.T) {
 		t.Fatalf("unexpected recovery result: got=%+v postCalls=%d", got, postCalls)
 	}
 }
+
+func TestAssignSingleShotDoesNotRetry(t *testing.T) {
+	postCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assignments":
+			_, _ = w.Write([]byte(")]}'\n" + `{"assignments":[]}`))
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(")]}'\n" + `{"acc":"L4","nbh":"abc","token":"xsrf-1","variant":"GPU"}`))
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodPost:
+			postCalls++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`<!DOCTYPE html><title>Error 503</title>`))
+		default:
+			http.Error(w, "unexpected", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{Domain: srv.URL, Tokens: stubTokens{token: "t"}, HTTPClient: srv.Client()}
+	_, err := c.Assign(context.Background(), AssignOptions{
+		Variant:     VariantGPU,
+		Accelerator: AccL4,
+		Persistent:  false,
+	})
+	if err == nil {
+		t.Fatalf("expected error on 503")
+	}
+	if postCalls != 1 {
+		t.Fatalf("expected strictly 1 POST in single-shot mode, got %d", postCalls)
+	}
+}
+
+func TestAssignOutcome5AbortsImmediatelyInPhase1AndPhase2(t *testing.T) {
+	origMin := minRetryIntervalSec
+	minRetryIntervalSec = 0
+	defer func() { minRetryIntervalSec = origMin }()
+
+	// Phase 1 GET returns HTTP 503 with outcome: 5
+	getCalls := 0
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tun/m/assignments" {
+			_, _ = w.Write([]byte(")]}'\n" + `{"assignments":[]}`))
+			return
+		}
+		getCalls++
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(")]}'\n" + `{"outcome": 5}`))
+	}))
+	defer srv1.Close()
+
+	c1 := &Client{Domain: srv1.URL, Tokens: stubTokens{token: "t"}, HTTPClient: srv1.Client()}
+	_, err := c1.Assign(context.Background(), AssignOptions{
+		Variant:     VariantGPU,
+		Accelerator: AccT4,
+		Persistent:  true,
+	})
+	if !IsAccountRestricted(err) || getCalls != 1 {
+		t.Fatalf("expected immediate AccountRestrictedError on Phase 1 outcome=5; err=%v calls=%d", err, getCalls)
+	}
+
+	// Phase 2 POST returns HTTP 503 with outcome: DENYLISTED
+	postCalls := 0
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assignments":
+			_, _ = w.Write([]byte(")]}'\n" + `{"assignments":[]}`))
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(")]}'\n" + `{"acc":"T4","nbh":"abc","token":"xsrf-2","variant":"GPU"}`))
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodPost:
+			postCalls++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(")]}'\n" + `{"outcome":"DENYLISTED"}`))
+		}
+	}))
+	defer srv2.Close()
+
+	c2 := &Client{Domain: srv2.URL, Tokens: stubTokens{token: "t"}, HTTPClient: srv2.Client()}
+	_, err = c2.Assign(context.Background(), AssignOptions{
+		Variant:     VariantGPU,
+		Accelerator: AccT4,
+		Persistent:  true,
+	})
+	if !IsAccountRestricted(err) || postCalls != 1 {
+		t.Fatalf("expected immediate AccountRestrictedError on Phase 2 DENYLISTED; err=%v calls=%d", err, postCalls)
+	}
+}
+
+func TestAssignFast503CircuitBreaker(t *testing.T) {
+	origMin := minRetryIntervalSec
+	minRetryIntervalSec = 0
+	defer func() { minRetryIntervalSec = origMin }()
+
+	postCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assignments":
+			_, _ = w.Write([]byte(")]}'\n" + `{"assignments":[]}`))
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(")]}'\n" + `{"acc":"L4","nbh":"abc","token":"xsrf-cb","variant":"GPU"}`))
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodPost:
+			postCalls++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"service unavailable"}`))
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{Domain: srv.URL, Tokens: stubTokens{token: "t"}, HTTPClient: srv.Client()}
+	_, err := c.Assign(context.Background(), AssignOptions{
+		Variant:          VariantGPU,
+		Accelerator:      AccL4,
+		Persistent:       true,
+		RetryIntervalSec: 0,
+	})
+	if err == nil || !strings.Contains(err.Error(), "防风控熔断") {
+		t.Fatalf("expected circuit breaker error, got: %v", err)
+	}
+	if postCalls != 2 {
+		t.Fatalf("expected circuit breaker to trip on 2nd fast 503, got %d POST calls", postCalls)
+	}
+}

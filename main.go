@@ -19,7 +19,7 @@ var appIconPNG []byte
 
 // appVersion is overridden at release build time via:
 // -ldflags "-X main.appVersion=1.0.x"
-var appVersion = "1.0.3"
+var appVersion = "1.0.4"
 
 var (
 	eventState  = mygo.NewEvent[service.AppState]("state")

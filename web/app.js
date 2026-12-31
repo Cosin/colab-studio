@@ -263,22 +263,28 @@
       const hwTagClass =
         p.variant === "GPU" ? "tag-gpu" : p.variant === "TPU" ? "tag-tpu" : "tag-cpu";
       const vram = HARDWARE_VRAM[p.hardware] ? ` · ${HARDWARE_VRAM[p.hardware]}` : "";
-      const title = p.alias ? `${p.alias}（正在持续申请 ${p.hardware}）` : `正在持续申请 ${p.hardware} 实例`;
-      const attemptBadge = `第 ${p.attempt || 1} 次尝试`;
+      const modeLabel = p.persistent ? "持续抢卡中 · 风控熔断已开" : "安全单次申请 · 0 重试";
+      const title = p.alias
+        ? `${p.alias}（正在申请 ${p.hardware}）`
+        : `正在申请 ${p.hardware} 实例`;
+      const attemptBadge = p.persistent ? `<span class="tag tag-green">第 ${p.attempt || 1} 次尝试</span>` : "";
+      const subText = p.persistent
+        ? `间隔 ${p.retryIntervalSec || 30}s · ${state.webhook?.enabled && state.webhook?.url ? "申请到/风控时自动推送 Webhook" : "未开启 Webhook 推送"}`
+        : `${state.webhook?.enabled && state.webhook?.url ? "申请到/风控时自动推送 Webhook" : "单次请求，失败立即停止"}`;
       return `
         <article class="runtime-card pending-card" data-pending-id="${escapeHTML(p.id)}">
           <div class="rt-head">
             <div>
               <div class="rt-badges">
-                <span class="tag tag-blue">持续申请中 · 无超时</span>
-                <span class="tag tag-green">${escapeHTML(attemptBadge)}</span>
+                <span class="tag tag-blue">${modeLabel}</span>
+                ${attemptBadge}
                 <span class="tag ${hwTagClass}">${escapeHTML(p.hardware + vram)}</span>
                 <span class="tag ${p.highRam ? "tag-hm" : "tag-cpu"}">${p.highRam ? "High-RAM" : "Standard"}</span>
               </div>
               <div class="rt-title-row">
                 <span class="rt-name">${escapeHTML(title)}</span>
               </div>
-              <div class="rt-endpoint">间隔 ${p.retryIntervalSec || 15}s · ${state.webhook?.enabled && state.webhook?.url ? "申请到后自动推送 Webhook" : "未开启 Webhook 推送"}</div>
+              <div class="rt-endpoint">${subText}</div>
             </div>
             <button class="btn btn-danger btn-sm" data-action="cancel-assign" data-id="${escapeHTML(p.id)}">取消申请</button>
           </div>
@@ -1029,9 +1035,21 @@
     });
 
     // Assign modal
+    const syncPersistentUI = () => {
+      const on = $("assignPersistent").checked;
+      $("assignRetryWrap").classList.toggle("hidden", !on);
+      $("btnConfirmAssign").textContent = on ? "开始持续抢卡（带风控熔断）" : "确认申请（安全单次）";
+      $("assignRetryHint").textContent = on
+        ? "持续抢卡模式：最小间隔 30s，若收到 outcome=5 或连续 2 次秒回 HTTP 503（<5s）将立即熔断停止。"
+        : "安全单次模式（等价 COLAB_CLI_ASSIGN_RETRIES=0）：仅请求 1 次，避免高频重试触发账号限制。";
+    };
+    $("assignPersistent").addEventListener("change", syncPersistentUI);
+
     const openAssign = () => {
       const tsReady = Boolean(state.tailscale?.clientId && state.tailscale?.clientSecret && state.tailscale?.tags);
       $("assignAutoTailscale").checked = Boolean(state.tailscale?.enabled && tsReady);
+      $("assignPersistent").checked = false;
+      syncPersistentUI();
       renderAcceleratorPicker();
       renderSavedNotebooksUI();
       openModal("assignModal");
@@ -1074,6 +1092,7 @@
       const submitBtn = $("btnConfirmAssign");
       submitBtn.disabled = true;
       try {
+        const isPersistent = $("assignPersistent").checked;
         const next = await call("AssignRuntime", {
           alias: $("assignAlias").value.trim(),
           variant: selectedVariant,
@@ -1083,13 +1102,14 @@
           keepSec: Number($("assignKeepSec").value || 120),
           autoTailscale: $("assignAutoTailscale").checked,
           autoNotebookPath: $("assignAutoNotebook").value || "",
-          retryIntervalSec: Number($("assignRetrySec").value || 15),
+          persistent: isPersistent,
+          retryIntervalSec: Number($("assignRetrySec").value || 30),
         });
         $("assignAlias").value = "";
         closeModal("assignModal");
         switchTab("runtimes");
         applyState(next);
-        toast("已启动持续申请任务（无超时限制，可随时取消）", "info");
+        toast(isPersistent ? "已启动持续抢卡（已开启 outcome=5 / 秒回503 熔断）" : "已提交安全单次申请，可在主页查看进度", "info");
       } catch (err) {
         toast(errMsg(err), "error");
       } finally {

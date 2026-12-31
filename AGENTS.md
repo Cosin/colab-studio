@@ -8,7 +8,7 @@
 
 - **应用名称**：Colab Studio（Go Module：`colab-gui`）
 - **技术栈**：Go `1.27.4`（`CGO_ENABLED=0`） + [MyGo](https://github.com/egoist/mygo) (`v1.0.0-beta.15`，Windows 使用系统 WebView2) + 原生 HTML/CSS/JS（`//go:embed all:web`，零 Node 构建步骤）
-- **当前版本**：`v1.0.3`
+- **当前版本**：`v1.0.4`
 - **版本迭代规范**：遵循语义化版本；**后续小功能迭代与修复默认递增第三位补丁号**（`1.0.0` → `1.0.1` → `1.0.2` ...）。主/次版本号仅在重大架构变化时提升。
 - **核心边界（明确做什么 / 不做什么）**：
   - **负责**：Google OAuth2 登录、Colab 机器申请（无超时持续抢卡 + 孤儿机接管）、算力 CCU 展示、定时保活、纯 Go 挂载/卸载 Google Drive、**运行指定本地 `.ipynb` Notebook（流式输出 + 环境变量注入 + Kernel 中断 + 申请后自动运行）**、多路复用 SSH 端口转发（`-L` / `-R`）、本地 SSH 代理网关与一键开终端、Tailscale OAuth 自动组网、Webhook 通知、本地配置与 HTTP 诊断日志落盘。
@@ -86,10 +86,10 @@ colab-gui/
 - **二段 XSRF 分配与释放**：
   - `GET /tun/m/assign?...` 阶段一返回的 `variant` 是**字符串**（如 `"GPU"`），而已存在或阶段二 `POST` 返回的 `variant` 是**整数**（`0/1/2`），因此解析时使用 `json.RawMessage` + `parseVariantInt` 兼容两种形态。
   - `shape=hm`（High-RAM）仅支持 **`NONE`（CPU）、`T4`、`A100`**；`L4 / G4 / H100 / V5E1 / V6E1` 传入 `shape=hm` 会触发 `HTTP 400`。
-- **大卡 30 秒 HTTP 503 与孤儿机接管**（参考 `googlecolab/google-colab-cli` PR #386）：
-  - 实测申请 `L4` 时 `GET /tun/m/assign` 445ms 返回 200，但 `POST /tun/m/assign` 会在 ~30.5s 触发 Google 前端网关 HTML 503 超时，而后端可能正在或已经完成了机器分配。
-  - 已在 `Client.Assign` 实现：`120s` 客户端超时 + 每次 502/503/504/超时后立即查 `GET /tun/m/assignments` 比对新增实例（孤儿机自动接管）+ **无超时持续申请循环**。
-  - **风控保护**：若服务端返回 `outcome=5`（明确账号风控/denylist）或 `400/401/403`，必须**立即停止自动重试**，切勿死循环加剧风控。
+- **大卡 30 秒 HTTP 503、孤儿机接管与 `outcome=5` 防风控熔断**（参考 `googlecolab/google-colab-cli` PR #386 及社区风控经验）：
+  - 实测申请 `L4` 时 `POST /tun/m/assign` 可能在 ~30.5s 触发 Google 前端网关 HTML 503 超时，而后端可能已完成分配；因此保留 `120s` 客户端超时与只读 `GET /tun/m/assignments` 孤儿机自动接管。
+  - **默认采用「安全单次模式」（`Persistent: false`，0 自动重试，等价 `COLAB_CLI_ASSIGN_RETRIES=0`）**，持续抢卡改为手动显式勾选（最小间隔 `30s`）。
+  - **全链路风控拦截**：在 Phase 1 (`GET`)、Phase 2 (`POST`)、HTTP 200 空 endpoint 及 `ExplainError` 中统一识别 `outcome=5` / `DENYLISTED`（含整型与字符串枚举），一旦命中**立刻中止所有重试**，抛出 `AccountRestrictedError` 强警示并可选触发 Webhook 风控告警；同时对**连续 2 次秒回 HTTP 503（耗时 <5s）**自动熔断停止。
 - **CCU 算力与套餐过期时间（已核实官方文档与 schema）**：
   - 核查过 `googlecolab/colab-vscode`（v1 Zod schema 与 v2 OpenAPI 模型）及 `googlecolab/google-colab-cli`，以下三个接口均**不返回**付费 CCU 过期时间或 AI Pro 套餐到期日：
     1. `GET /tun/m/ccu-info`（仅返回 `currentBalance`、`consumptionRateHourly`、`assignmentsCount`、`eligibleGpus`/`ineligibleGpus`、`eligibleTpus`/`ineligibleTpus`）；

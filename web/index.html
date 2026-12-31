@@ -263,7 +263,7 @@
   <div id="assignModal" class="modal-backdrop hidden">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h2>申请新的 Colab 机器（持续抢卡 · 无超时）</h2>
+        <h2>申请新的 Colab 机器</h2>
         <button class="btn-icon-close" data-close="assignModal">✕</button>
       </div>
       <form id="assignForm" class="modal-body">
@@ -297,21 +297,27 @@
           </label>
         </div>
 
+        <div class="field">
+          <label>自定义别名（可选，仅保存在本地）</label>
+          <input id="assignAlias" type="text" placeholder="例如：训练卡-1 / ComfyUI" />
+        </div>
+
         <div class="field-row">
-          <div class="field" style="flex: 1.2;">
-            <label>自定义别名（可选，仅保存在本地）</label>
-            <input id="assignAlias" type="text" placeholder="例如：训练卡-1 / ComfyUI" />
-          </div>
-          <div class="field" style="flex: 0.9;">
-            <label>持续重试间隔（不设过期时间）</label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="assignPersistent" />
+            <span>开启持续抢卡重试（默认关闭 = 安全单次 0 重试，防风控）</span>
+          </label>
+          <div class="inline-row hidden" id="assignRetryWrap">
+            <span class="hint">重试间隔</span>
             <select id="assignRetrySec">
-              <option value="10">10 秒</option>
-              <option value="15" selected>15 秒（推荐）</option>
-              <option value="30">30 秒</option>
+              <option value="30" selected>30 秒（推荐）</option>
+              <option value="45">45 秒</option>
               <option value="60">60 秒</option>
+              <option value="120">120 秒</option>
             </select>
           </div>
         </div>
+        <div class="hint" id="assignRetryHint">安全单次模式（等价 COLAB_CLI_ASSIGN_RETRIES=0）：仅请求 1 次，遇到 outcome=5 或秒回 503 立刻停止并告警。</div>
 
         <div class="field-row">
           <label class="checkbox-row">
@@ -354,7 +360,7 @@
 
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="assignModal">取消</button>
-          <button type="submit" class="btn btn-primary" id="btnConfirmAssign">开始持续申请</button>
+          <button type="submit" class="btn btn-primary" id="btnConfirmAssign">确认申请（安全单次）</button>
         </div>
       </form>
     </div>

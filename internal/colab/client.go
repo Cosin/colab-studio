@@ -141,10 +141,28 @@ type RequestError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	Elapsed    time.Duration
 }
 
 func (e *RequestError) Error() string {
 	return fmt.Sprintf("Colab API %s %s 返回 HTTP %d (%s)", e.Method, e.URL, e.StatusCode, e.Status)
+}
+
+// AccountRestrictedError indicates Colab returned outcome=5 / DENYLISTED.
+// Callers must immediately halt all automated retries and alert the user.
+type AccountRestrictedError struct {
+	StatusCode int
+	RawBody    string
+}
+
+func (e *AccountRestrictedError) Error() string {
+	return fmt.Sprintf("🚨 账号可能已被列入 Colab 限制名单（HTTP %d，outcome=5）：已立即停止自动重试！请马上在浏览器打开 https://colab.research.google.com/ 查看账号状态提示，切勿继续高频申请", e.StatusCode)
+}
+
+// IsAccountRestricted reports whether err indicates a Colab outcome=5 / denylist restriction.
+func IsAccountRestricted(err error) bool {
+	var target *AccountRestrictedError
+	return errors.As(err, &target)
 }
 
 // Client interacts directly with Google Colab's Tunnel Frontend HTTP API.
@@ -243,6 +261,7 @@ func (c *Client) doRequest(
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       cleanBody,
+			Elapsed:    elapsed,
 		}
 	}
 
@@ -354,10 +373,10 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 
 	retryInterval := opts.RetryIntervalSec
 	if retryInterval <= 0 {
-		retryInterval = 15
+		retryInterval = minRetryIntervalSec
 	}
-	if retryInterval < 5 {
-		retryInterval = 5
+	if retryInterval < minRetryIntervalSec {
+		retryInterval = minRetryIntervalSec
 	}
 	if retryInterval > 300 {
 		retryInterval = 300
@@ -374,15 +393,29 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 	// Phase 1: GET /tun/m/assign to obtain XSRF token (or existing assignment).
 	var xsrfToken string
 	var existing *Assignment
+	consecutiveFast503 := 0
 	for getAttempt := 1; ; getAttempt++ {
 		reportProgress(getAttempt, "正在获取 Colab 分配令牌 (Phase 1/2)...", "")
 		var err error
 		xsrfToken, existing, err = c.getAssignToken(ctx, assignURL)
 		if err == nil {
+			consecutiveFast503 = 0
 			break
+		}
+		if abortErr := c.checkFatalAssignError(err); abortErr != nil {
+			return nil, abortErr
 		}
 		if !opts.Persistent || !isRetryableAssignError(err) {
 			return nil, ExplainError(err, string(acc))
+		}
+		if isFast503(err) {
+			consecutiveFast503++
+			if consecutiveFast503 >= 2 {
+				c.logf("error", "Phase 1 连续 %d 次秒回 HTTP 503（<5s），触发防风控熔断并停止重试", consecutiveFast503)
+				return nil, fmt.Errorf("触发防风控熔断：连续 %d 次秒回 HTTP 503（耗时 <5s），已停止持续申请，请查看运行日志原始响应并前往 https://colab.research.google.com/ 检查账号状态", consecutiveFast503)
+			}
+		} else {
+			consecutiveFast503 = 0
 		}
 		brief := shortErrorSummary(err)
 		reportProgress(getAttempt, fmt.Sprintf("获取令牌失败（%s），%d 秒后继续重试...", brief, retryInterval), brief)
@@ -398,19 +431,18 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 	}
 
 	// Phase 2: POST /tun/m/assign with X-Goog-Colab-Token header.
-	// In persistent mode, keep retrying indefinitely (no expiry) until assigned or canceled by user.
-	const finiteMaxRetries = 5
-	backoffSchedule := []int{5, 10, 15, 20, 30}
+	// - When Persistent == false (default safe single-shot mode): strictly 0 retries (equivalent to COLAB_CLI_ASSIGN_RETRIES=0).
+	//   On slow 502/503/504 or read timeout, performs one read-only ListAssignments() orphan-VM check without re-POSTing.
+	// - When Persistent == true: retries with >=30s interval while enforcing immediate abort on outcome=5/DENYLISTED
+	//   and a circuit breaker on consecutive fast (<5s) HTTP 503 responses.
 	var lastErr error
 	var lastBrief string
 
 	for attempt := 1; ; attempt++ {
 		if attempt == 1 {
 			reportProgress(attempt, "正在向 Colab 请求分配计算节点 (Phase 2/2)...", "")
-		} else if opts.Persistent {
-			reportProgress(attempt, fmt.Sprintf("持续申请中：正在发起第 %d 次分配请求...", attempt), lastBrief)
 		} else {
-			reportProgress(attempt, fmt.Sprintf("正在重新提交分配请求（第 %d/%d 次）...", attempt, finiteMaxRetries+1), lastBrief)
+			reportProgress(attempt, fmt.Sprintf("持续抢卡中：正在发起第 %d 次分配请求...", attempt), lastBrief)
 		}
 
 		body, err := c.doRequest(ctx, http.MethodPost, assignURL, map[string]string{
@@ -419,17 +451,23 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 		if err == nil {
 			var assigned struct {
 				Assignment
-				Outcome int `json:"outcome"`
+				Outcome json.RawMessage `json:"outcome"`
 			}
 			if err := json.Unmarshal(body, &assigned); err != nil {
 				return nil, fmt.Errorf("解析申请机器响应失败: %w", err)
 			}
 			if assigned.Endpoint == "" {
-				// outcome=4 (temporary quota/capacity) or outcome=2 can be retried in persistent mode;
-				// outcome=5 (denylist) must NEVER be retried.
-				if opts.Persistent && assigned.Outcome != 5 && assigned.Outcome != 0 {
-					lastErr = explainAssignOutcome(assigned.Outcome, string(body))
-					lastBrief = fmt.Sprintf("outcome=%d", assigned.Outcome)
+				outcome, denylisted, quotaExceeded := detectAssignOutcome(string(body))
+				if denylisted || outcome == 5 {
+					c.logf("error", "🚨 检测到 outcome=5 / DENYLISTED，已立即停止申请！")
+					return nil, &AccountRestrictedError{StatusCode: http.StatusOK, RawBody: string(body)}
+				}
+				if quotaExceeded || outcome == 4 || !opts.Persistent {
+					return nil, explainAssignOutcome(outcome, string(body))
+				}
+				if outcome != 0 {
+					lastErr = explainAssignOutcome(outcome, string(body))
+					lastBrief = fmt.Sprintf("outcome=%d", outcome)
 					reportProgress(attempt, fmt.Sprintf("暂未分配到机器（%s），%d 秒后继续第 %d 次尝试...", lastBrief, retryInterval, attempt+1), lastBrief)
 					select {
 					case <-ctx.Done():
@@ -438,7 +476,7 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 					}
 					continue
 				}
-				return nil, explainAssignOutcome(assigned.Outcome, string(body))
+				return nil, explainAssignOutcome(outcome, string(body))
 			}
 			res := assigned.Assignment
 			if sec := res.RuntimeProxyInfo.TokenExpiresInSeconds; sec > 0 {
@@ -454,41 +492,45 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 		if errors.Is(err, context.Canceled) {
 			return nil, context.Canceled
 		}
-		var reqErr *RequestError
-		if errors.As(err, &reqErr) && isNonRetryableAssignBody(reqErr.Body) {
-			c.logf("warn", "检测到不可重试的 Colab 响应，已立即停止重试以避免触发风控")
-			break
+		if abortErr := c.checkFatalAssignError(err); abortErr != nil {
+			return nil, abortErr
 		}
 		if !isRetryableAssignError(err) {
 			break
 		}
 
-		// Orphan-VM guard: check if the backend actually finished creating a matching runtime despite 503/timeout.
+		// Orphan-VM guard (read-only GET /assignments): check if backend created a matching VM despite 503/timeout.
 		lastBrief = shortErrorSummary(err)
-		reportProgress(attempt, fmt.Sprintf("第 %d 次请求返回 %s，正在检查后端是否已创建成功...", attempt, lastBrief), lastBrief)
+		reportProgress(attempt, fmt.Sprintf("请求返回 %s，正在只读检查后端是否已分配成功...", lastBrief), lastBrief)
 		if recovered := c.findNewMatchingAssignment(ctx, preExisting, acc); recovered != nil {
 			c.logf("success", "虽收到 %s，但后端已成功分配 %s (%s)，已自动接管！", lastBrief, recovered.Endpoint, recovered.HardwareLabel())
 			return recovered, nil
 		}
 
-		if !opts.Persistent && attempt > finiteMaxRetries {
+		// Safe single-shot mode: never re-POST /tun/m/assign.
+		if !opts.Persistent {
 			break
 		}
 
-		waitSec := retryInterval
-		if !opts.Persistent {
-			waitSec = backoffSchedule[min(attempt-1, len(backoffSchedule)-1)]
-		} else if reqErr != nil && reqErr.StatusCode == 429 && waitSec < 30 {
-			waitSec = 30
+		// Fast-503 circuit breaker: abort after 2 consecutive sub-5s 503s to avoid burning account trust.
+		if isFast503(err) {
+			consecutiveFast503++
+			if consecutiveFast503 >= 2 {
+				c.logf("error", "连续 %d 次秒回 HTTP 503（耗时 <5s），触发防风控熔断并停止持续抢卡！", consecutiveFast503)
+				return nil, fmt.Errorf("触发防风控熔断：连续 %d 次秒回 HTTP 503（耗时 <5s），已停止自动重试！请查看运行日志原始响应，并前往 https://colab.research.google.com/ 检查账号状态", consecutiveFast503)
+			}
+		} else {
+			consecutiveFast503 = 0
 		}
 
-		if opts.Persistent {
-			reportProgress(attempt, fmt.Sprintf("第 %d 次未分配到（%s），%d 秒后继续第 %d 次尝试（无超时，可随时取消）...", attempt, lastBrief, waitSec, attempt+1), lastBrief)
-			c.logf("warn", "持续申请第 %d 次遇到 %s，%d 秒后继续下一次尝试", attempt, lastBrief, waitSec)
-		} else {
-			reportProgress(attempt, fmt.Sprintf("遇到 %s，%d 秒后自动重试 (%d/%d)...", lastBrief, waitSec, attempt, finiteMaxRetries), lastBrief)
-			c.logf("warn", "申请机器遇到 %s，将在 %d 秒后进行第 %d/%d 次重试", lastBrief, waitSec, attempt, finiteMaxRetries)
+		var reqErr *RequestError
+		waitSec := retryInterval
+		if errors.As(err, &reqErr) && reqErr.StatusCode == 429 && waitSec < 60 {
+			waitSec = 60
 		}
+
+		reportProgress(attempt, fmt.Sprintf("第 %d 次未分配到（%s），%d 秒后继续第 %d 次尝试（可随时取消）...", attempt, lastBrief, waitSec, attempt+1), lastBrief)
+		c.logf("warn", "持续抢卡第 %d 次遇到 %s，%d 秒后继续下一次尝试", attempt, lastBrief, waitSec)
 
 		select {
 		case <-ctx.Done():
@@ -496,7 +538,7 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 		case <-time.After(time.Duration(waitSec) * time.Second):
 		}
 
-		// Reconcile same nbh (or regenerate fresh nbh if GET fails with 412/404) before next POST.
+		// Reconcile same nbh (or regenerate fresh nbh if GET fails) before next POST.
 		nextToken, reconciled, rErr := c.getAssignToken(ctx, assignURL)
 		if rErr == nil {
 			if reconciled != nil {
@@ -505,8 +547,10 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 			if nextToken != "" {
 				xsrfToken = nextToken
 			}
-		} else if opts.Persistent {
-			// Generate a fresh nbh in case the old notebook hash got stuck on the server.
+		} else {
+			if abortErr := c.checkFatalAssignError(rErr); abortErr != nil {
+				return nil, abortErr
+			}
 			nbh = UUIDToWebSafeBase64(newUUIDv4())
 			assignURL = c.buildAssignURL(nbh, variant, acc, useHighRAM)
 			if freshTok, freshAs, fErr := c.getAssignToken(ctx, assignURL); fErr == nil {
@@ -516,11 +560,43 @@ func (c *Client) Assign(ctx context.Context, opts AssignOptions) (*Assignment, e
 				if freshTok != "" {
 					xsrfToken = freshTok
 				}
+			} else if abortErr := c.checkFatalAssignError(fErr); abortErr != nil {
+				return nil, abortErr
 			}
 		}
 	}
 
 	return nil, ExplainError(lastErr, string(acc))
+}
+
+func (c *Client) checkFatalAssignError(err error) error {
+	var reqErr *RequestError
+	if !errors.As(err, &reqErr) {
+		return nil
+	}
+	outcome, denylisted, quotaExceeded := detectAssignOutcome(reqErr.Body)
+	if denylisted || outcome == 5 {
+		c.logf("error", "🚨 检测到 Colab 返回 outcome=5 / DENYLISTED（HTTP %d，耗时 %s），已立即强制中止重试！", reqErr.StatusCode, reqErr.Elapsed)
+		return &AccountRestrictedError{
+			StatusCode: reqErr.StatusCode,
+			RawBody:    reqErr.Body,
+		}
+	}
+	if quotaExceeded || outcome == 4 {
+		c.logf("warn", "检测到 Colab 返回 outcome=4（配额/算力不足，HTTP %d），已停止自动重试", reqErr.StatusCode)
+		return explainAssignOutcome(4, reqErr.Body)
+	}
+	return nil
+}
+
+var minRetryIntervalSec = 30
+
+func isFast503(err error) bool {
+	var reqErr *RequestError
+	if !errors.As(err, &reqErr) {
+		return false
+	}
+	return reqErr.StatusCode == http.StatusServiceUnavailable && reqErr.Elapsed > 0 && reqErr.Elapsed < 5*time.Second
 }
 
 func isRetryableAssignError(err error) bool {
@@ -700,10 +776,26 @@ func newUUIDv4() string {
 
 // ExplainError translates Colab HTTP errors into clear Chinese user-facing messages.
 func ExplainError(err error, accelerator string) error {
+	var restrictedErr *AccountRestrictedError
+	if errors.As(err, &restrictedErr) {
+		return restrictedErr
+	}
 	var reqErr *RequestError
 	if !errors.As(err, &reqErr) {
 		return err
 	}
+	// Always prioritize explicit Colab outcome codes (especially outcome=5 denylist) over generic HTTP status text.
+	outcome, denylisted, quotaExceeded := detectAssignOutcome(reqErr.Body)
+	if denylisted || outcome == 5 {
+		return &AccountRestrictedError{
+			StatusCode: reqErr.StatusCode,
+			RawBody:    reqErr.Body,
+		}
+	}
+	if quotaExceeded || outcome == 4 {
+		return explainAssignOutcome(4, reqErr.Body)
+	}
+
 	switch reqErr.StatusCode {
 	case 400:
 		if accelerator != "" && accelerator != string(AccNONE) {
@@ -719,35 +811,77 @@ func ExplainError(err error, accelerator string) error {
 	case 412:
 		return errors.New("申请机器被拒绝（HTTP 412）：可能已达到同时运行的机器数量上限，或该型号当前配额不足，请先释放闲置机器或更换型号")
 	case 429:
-		return errors.New("请求过于频繁或达到并发限制（HTTP 429），请稍后重试")
+		return errors.New("请求过于频繁或达到并发限制（HTTP 429），请暂停申请并稍后再试")
 	case 502, 503, 504:
 		trimmed := strings.TrimSpace(reqErr.Body)
+		if reqErr.StatusCode == http.StatusServiceUnavailable && reqErr.Elapsed > 0 && reqErr.Elapsed < 5*time.Second {
+			detail := ""
+			if body := truncate(trimmed, 200); body != "" && !strings.HasPrefix(strings.ToLower(body), "<!doctype html") && !strings.HasPrefix(strings.ToLower(body), "<html") {
+				detail = fmt.Sprintf("（返回：%s）", body)
+			}
+			return fmt.Errorf("Colab 秒回 HTTP 503（仅耗时 %.1fs）%s：这可能不是常规库存不足，而是账号受限或风控拦截；请先查看运行日志并打开 https://colab.research.google.com/ 检查账号状态，切勿频繁重试", reqErr.Elapsed.Seconds(), detail)
+		}
 		if strings.HasPrefix(strings.ToLower(trimmed), "<!doctype html") || strings.HasPrefix(strings.ToLower(trimmed), "<html") {
 			hw := accelerator
 			if hw == "" || hw == string(AccNONE) {
 				hw = "目标机型"
 			}
-			return fmt.Errorf("Google 前端网关 30s 超时（HTTP %d）：%s 当前冷启动较慢或库存紧张，多次重试仍未分配成功；可稍后再试、先换 T4/其他型号，或尝试在网页版 Colab 激活一次该机型", reqErr.StatusCode, hw)
+			return fmt.Errorf("Google 前端网关超时（HTTP %d，耗时 %.1fs）：%s 当前冷启动较慢或库存紧张，可稍后再试或更换型号", reqErr.StatusCode, reqErr.Elapsed.Seconds(), hw)
 		}
 		detail := ""
 		if body := truncate(trimmed, 200); body != "" {
 			detail = fmt.Sprintf("（服务端返回：%s）", body)
 		}
-		return fmt.Errorf("Colab 后端暂时不可用（HTTP %d）%s：可能是该型号库存紧张或暂不可用，请稍后重试或更换规格", reqErr.StatusCode, detail)
+		return fmt.Errorf("Colab 后端暂时不可用（HTTP %d）%s：可能是该型号库存紧张或暂不可用，请查看运行日志详情", reqErr.StatusCode, detail)
 	default:
 		return fmt.Errorf("Colab 返回 HTTP %d: %s", reqErr.StatusCode, truncate(reqErr.Body, 180))
 	}
 }
 
-func isNonRetryableAssignBody(body string) bool {
+// detectAssignOutcome inspects a Colab response body (JSON or text) for outcome=5/DENYLISTED or outcome=4/QUOTA_EXCEEDED.
+func detectAssignOutcome(body string) (outcome int, denylisted bool, quotaExceeded bool) {
+	trimmed := strings.TrimSpace(string(StripXSSIPrefix([]byte(body))))
+	if trimmed == "" {
+		return 0, false, false
+	}
+
 	var parsed struct {
-		Outcome int `json:"outcome"`
+		Outcome json.RawMessage `json:"outcome"`
 	}
-	if json.Unmarshal([]byte(body), &parsed) == nil && (parsed.Outcome == 4 || parsed.Outcome == 5) {
-		return true
+	if json.Unmarshal([]byte(trimmed), &parsed) == nil && len(parsed.Outcome) > 0 {
+		var n int
+		if json.Unmarshal(parsed.Outcome, &n) == nil && n != 0 {
+			outcome = n
+		} else {
+			var s string
+			if json.Unmarshal(parsed.Outcome, &s) == nil {
+				switch strings.ToUpper(strings.TrimSpace(s)) {
+				case "5", "DENYLISTED", "OUTCOME_DENYLISTED":
+					outcome = 5
+				case "4", "QUOTA_EXCEEDED", "OUTCOME_QUOTA_EXCEEDED":
+					outcome = 4
+				case "2", "TOO_MANY_ASSIGNMENTS", "OUTCOME_TOO_MANY_ASSIGNMENTS":
+					outcome = 2
+				}
+			}
+		}
 	}
-	lower := strings.ToLower(body)
-	return strings.Contains(lower, "denylist") || strings.Contains(lower, "forbidden")
+
+	lower := strings.ToLower(trimmed)
+	compact := strings.ReplaceAll(strings.ReplaceAll(lower, " ", ""), "\n", "")
+	if outcome == 5 || strings.Contains(compact, `"outcome":5`) || strings.Contains(compact, `"outcome":"5"`) || strings.Contains(lower, "denylist") {
+		denylisted = true
+		if outcome == 0 {
+			outcome = 5
+		}
+	}
+	if outcome == 4 || strings.Contains(compact, `"outcome":4`) || strings.Contains(lower, "quota_exceeded") {
+		quotaExceeded = true
+		if outcome == 0 {
+			outcome = 4
+		}
+	}
+	return outcome, denylisted, quotaExceeded
 }
 
 func explainAssignOutcome(outcome int, rawBody string) error {
@@ -757,7 +891,7 @@ func explainAssignOutcome(outcome int, rawBody string) error {
 	case 4:
 		return errors.New("Colab 拒绝分配（outcome=4）：当前账号配额/算力单元不足，无法分配该规格，请更换 CPU/T4 或检查余额")
 	case 5:
-		return errors.New("Colab 拒绝分配（outcome=5）：账号被临时风控或限制自动化分配，请勿频繁重试，先在浏览器打开 Colab 验证")
+		return &AccountRestrictedError{StatusCode: http.StatusOK, RawBody: rawBody}
 	default:
 		return fmt.Errorf("Colab 未返回可用机器（outcome=%d，原始响应：%s）", outcome, truncate(rawBody, 220))
 	}
